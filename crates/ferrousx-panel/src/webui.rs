@@ -304,7 +304,12 @@ fn route_authenticated_webui_request(
                 "xdp_passed_clean": snap.xdp_passed_clean,
                 "xdp_dropped_ddos": snap.xdp_dropped_ddos,
             });
-            ("200 OK", None, "application/json; charset=utf-8", json.to_string())
+            (
+                "200 OK",
+                None,
+                "application/json; charset=utf-8",
+                json.to_string(),
+            )
         }
         (_, "/api/status") => (
             "405 Method Not Allowed",
@@ -330,7 +335,12 @@ fn route_authenticated_webui_request(
                             "message": format!("Hot-Reload RCU + SNI thành công! Epoch hiện tại: v{new_epoch}"),
                             "epoch": new_epoch
                         });
-                        ("200 OK", None, "application/json; charset=utf-8", json.to_string())
+                        (
+                            "200 OK",
+                            None,
+                            "application/json; charset=utf-8",
+                            json.to_string(),
+                        )
                     }
                     Err(e) => {
                         warn!(error = %e, "WebUI Reload thất bại");
@@ -446,7 +456,8 @@ async fn handle_webui_client(
     if !is_authenticated {
         tracker.record_fail(peer_ip);
         warn!(%peer_ip, path, "Chặn truy cập API WebUI không có Admin Token hợp lệ");
-        let body = br#"{"success":false,"error":"401 Unauthorized: Missing or Invalid X-FerrousX-Token"}"#;
+        let body =
+            br#"{"success":false,"error":"401 Unauthorized: Missing or Invalid X-FerrousX-Token"}"#;
         write_secure_response(
             &mut stream,
             "401 Unauthorized",

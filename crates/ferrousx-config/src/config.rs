@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
-use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
+use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -917,8 +917,7 @@ impl ServerConfig {
         if let Some(v) = lookup("FERROUSX_PHPMYADMIN_UPSTREAM") {
             self.phpmyadmin_upstream = v;
         }
-        if let Some(b) =
-            lookup("FERROUSX_ENABLE_DYNAMIC_WWWROOT").and_then(|s| parse_env_bool(&s))
+        if let Some(b) = lookup("FERROUSX_ENABLE_DYNAMIC_WWWROOT").and_then(|s| parse_env_bool(&s))
         {
             self.enable_dynamic_wwwroot_host = b;
         }
@@ -990,11 +989,7 @@ pub fn parse_env_content(raw: &str) -> HashMap<String, String> {
             continue;
         };
         let key = k.trim();
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             continue;
         }
         let val_raw = v.trim();
@@ -1528,7 +1523,9 @@ impl ConfigManager {
         }
 
         if cfg.tls.enable_zero_rtt {
-            warn!("CẢNH BÁO BẢO MẬT: tls.enable_zero_rtt đang bật. FerrousX sẽ chặn các phương thức non-idempotent (POST/PUT/DELETE/PATCH) trên 0-RTT early data để chống Replay Attack.");
+            warn!(
+                "CẢNH BÁO BẢO MẬT: tls.enable_zero_rtt đang bật. FerrousX sẽ chặn các phương thức non-idempotent (POST/PUT/DELETE/PATCH) trên 0-RTT early data để chống Replay Attack."
+            );
         }
 
         cfg.sites_dir = validate_absolute_clean_path(&cfg.sites_dir, "sites_dir")?;
@@ -1946,13 +1943,7 @@ pub fn send_listening_fds(uds_stream: &UnixStream, fds: &[RawFd]) -> Result<(), 
     let iov = [IoSlice::new(payload)];
     let cmsg = [ControlMessage::ScmRights(fds)];
 
-    sendmsg::<()>(
-        uds_stream.as_raw_fd(),
-        &iov,
-        &cmsg,
-        MsgFlags::empty(),
-        None,
-    )?;
+    sendmsg::<()>(uds_stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)?;
     info!(
         count = fds.len(),
         "Đã chuyển giao thành công các socket FD qua SCM_RIGHTS"
@@ -2028,7 +2019,8 @@ mod tests {
     #[test]
     fn test_default_conf_toml_parses_completely() {
         let raw = include_str!("../../../conf/ferrousx.toml");
-        let parsed: ServerConfig = toml::from_str(raw).expect("conf/ferrousx.toml must parse cleanly");
+        let parsed: ServerConfig =
+            toml::from_str(raw).expect("conf/ferrousx.toml must parse cleanly");
         assert_eq!(parsed.bind_http_addr, "0.0.0.0:80");
         assert_eq!(parsed.bind_https_addr, "0.0.0.0:443");
         assert!(parsed.enable_http3_quic);
@@ -2088,7 +2080,10 @@ INVALID KEY=123
             parsed.get("FERROUSX_WAF_MODE").map(String::as_str),
             Some("monitor")
         );
-        assert_eq!(parsed.get("FERROUSX_WORKERS").map(String::as_str), Some("4"));
+        assert_eq!(
+            parsed.get("FERROUSX_WORKERS").map(String::as_str),
+            Some("4")
+        );
         assert_eq!(
             parsed.get("RUST_LOG").map(String::as_str),
             Some("ferrousx=debug")

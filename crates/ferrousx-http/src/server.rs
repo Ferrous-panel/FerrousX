@@ -12,8 +12,8 @@
 //!   - Định tuyến phpMyAdmin (`/phpadmin`, `/phpmyadmin`) cách ly theo host quản trị
 //!   - Thực thi PHP-FPM FastCGI chuẩn (`PATH_INFO`/`PATH_TRANSLATED`, chống Httpoxy CVE-2016-5385)
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
@@ -36,16 +36,16 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
 use ferrousx_config::config::{
-    is_forbidden_ssrf_ip, validate_upstream_origin, BackendProtocol, CompressionConfig,
-    ConfigManager, RouteRule, ServerConfig, VirtualHost, WafMode,
+    BackendProtocol, CompressionConfig, ConfigManager, RouteRule, ServerConfig, VirtualHost,
+    WafMode, is_forbidden_ssrf_ip, validate_upstream_origin,
 };
 use ferrousx_core::metrics::EngineRuntimeStats;
 use ferrousx_proxy::fastcgi::{
     detect_php_fpm_socket, execute_fastcgi, normalize_and_decode_uri_path,
 };
 use ferrousx_proxy::pipeline::{
-    compress_response_body, CgiEnvironment, ContentEncoding, LiveBackendNode, MimeDetector,
-    UpstreamBalancer,
+    CgiEnvironment, ContentEncoding, LiveBackendNode, MimeDetector, UpstreamBalancer,
+    compress_response_body,
 };
 use ferrousx_proxy::waf::{WafDecision, ZeroAllocWafEngine};
 
@@ -93,7 +93,9 @@ impl ActiveConnectionTracker {
         }
 
         self.total_active.fetch_add(1, Ordering::Relaxed);
-        self.stats.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .active_connections
+            .fetch_add(1, Ordering::Relaxed);
         Some(ConnectionGuard {
             tracker: Arc::clone(self),
             ip,
@@ -732,12 +734,8 @@ where
 
         if let Some(first_crlf) = read_buf[..header_end].windows(2).position(|w| w == b"\r\n") {
             if first_crlf > max_req_line_bytes {
-                write_simple_http1_error(
-                    &mut stream,
-                    StatusCode::URI_TOO_LONG,
-                    "414 URI Too Long",
-                )
-                .await?;
+                write_simple_http1_error(&mut stream, StatusCode::URI_TOO_LONG, "414 URI Too Long")
+                    .await?;
                 return Ok(());
             }
         } else if header_end > max_req_line_bytes {
@@ -804,11 +802,7 @@ where
 
         for h in req.headers.iter() {
             let name = h.name;
-            if name.is_empty()
-                || name
-                    .bytes()
-                    .any(|b| b <= 0x20 || b == 0x7f || b == b':')
-            {
+            if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
                 write_simple_http1_error(
                     &mut stream,
                     StatusCode::BAD_REQUEST,
@@ -911,8 +905,7 @@ where
                 if low.contains("upgrade") {
                     is_upgrade_conn = true;
                 }
-            } else if name.eq_ignore_ascii_case("upgrade")
-                && val.eq_ignore_ascii_case("websocket")
+            } else if name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
             {
                 is_websocket_upgrade = true;
             }
@@ -999,7 +992,10 @@ where
         }
 
         // Xử lý `Expect: 100-continue` theo RFC 9110 §10.1.1 trước khi chờ body
-        if expect_100_continue && version >= 1 && (is_chunked || content_length > 0) && read_buf.is_empty()
+        if expect_100_continue
+            && version >= 1
+            && (is_chunked || content_length > 0)
+            && read_buf.is_empty()
         {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
             stream.flush().await?;
@@ -1204,19 +1200,17 @@ where
 
             loop {
                 match tokio::time::timeout(body_timeout, body_stream.data()).await {
-                    Ok(Some(Ok(chunk))) => {
-                        match total_body_len.checked_add(chunk.len()) {
-                            Some(new_len) if new_len <= cfg.client_max_body_size => {
-                                total_body_len = new_len;
-                                body_buf.extend_from_slice(&chunk);
-                                let _ = body_stream.flow_control().release_capacity(chunk.len());
-                            }
-                            _ => {
-                                body_too_large = true;
-                                break;
-                            }
+                    Ok(Some(Ok(chunk))) => match total_body_len.checked_add(chunk.len()) {
+                        Some(new_len) if new_len <= cfg.client_max_body_size => {
+                            total_body_len = new_len;
+                            body_buf.extend_from_slice(&chunk);
+                            let _ = body_stream.flow_control().release_capacity(chunk.len());
                         }
-                    }
+                        _ => {
+                            body_too_large = true;
+                            break;
+                        }
+                    },
                     Ok(Some(Err(_))) => {
                         body_err = true;
                         break;
@@ -1809,11 +1803,7 @@ fn select_longest_proxy_route<'a>(
         })
         .max_by_key(|r| {
             let p = r.path_prefix.trim().trim_end_matches('/');
-            if p.is_empty() {
-                1usize
-            } else {
-                p.len()
-            }
+            if p.is_empty() { 1usize } else { p.len() }
         })
 }
 
@@ -2059,9 +2049,15 @@ async fn dispatch_http_request_full(
         }
 
         if norm_path.starts_with("/phpadmin/") || norm_path.starts_with("/phpmyadmin/") {
-            let resp =
-                proxy_http1_upstream_dispatch(&cfg.phpmyadmin_upstream, req, cfg, true, true, stats)
-                    .await;
+            let resp = proxy_http1_upstream_dispatch(
+                &cfg.phpmyadmin_upstream,
+                req,
+                cfg,
+                true,
+                true,
+                stats,
+            )
+            .await;
             return maybe_compress_dispatch_response(req, cfg, resp).await;
         }
     }
@@ -2150,9 +2146,8 @@ async fn dispatch_http_request_full(
                         target_uri.push('?');
                         target_uri.push_str(&req.query);
                     }
-                    let location = sanitize_header_value(&format!(
-                        "https://{host_target}{target_uri}"
-                    ));
+                    let location =
+                        sanitize_header_value(&format!("https://{host_target}{target_uri}"));
                     return DispatchResponse::Buffered(HttpResponsePayload {
                         status,
                         headers: vec![("Location".to_string(), location)],
@@ -3026,8 +3021,7 @@ fn is_request_https(req: &IncomingRequest, cfg: &ServerConfig) -> bool {
     }
     if cfg.is_trusted_proxy(req.peer_ip) {
         for (k, v) in &req.headers {
-            if k.eq_ignore_ascii_case("x-forwarded-proto")
-                && v.trim().eq_ignore_ascii_case("https")
+            if k.eq_ignore_ascii_case("x-forwarded-proto") && v.trim().eq_ignore_ascii_case("https")
             {
                 return true;
             }
@@ -3471,13 +3465,7 @@ async fn proxy_http1_upstream_dispatch(
         return DispatchResponse::Buffered(bad_gateway_response());
     }
 
-    read_upstream_http1_dispatch(
-        UpstreamIo::Tcp(stream),
-        read_timeout,
-        max_resp_bytes,
-        stats,
-    )
-    .await
+    read_upstream_http1_dispatch(UpstreamIo::Tcp(stream), read_timeout, max_resp_bytes, stats).await
 }
 
 fn bad_gateway_response() -> HttpResponsePayload {
@@ -3623,17 +3611,15 @@ async fn read_upstream_http1_dispatch(
             while body_acc.len() < target_len {
                 match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
                     Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => {
-                        match body_acc.len().checked_add(n) {
-                            Some(new_len) if new_len <= max_response_bytes => {
-                                body_acc.extend_from_slice(&tmp[..n]);
-                            }
-                            _ => {
-                                stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                                return DispatchResponse::Buffered(bad_gateway_response());
-                            }
+                    Ok(Ok(n)) => match body_acc.len().checked_add(n) {
+                        Some(new_len) if new_len <= max_response_bytes => {
+                            body_acc.extend_from_slice(&tmp[..n]);
                         }
-                    }
+                        _ => {
+                            stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                            return DispatchResponse::Buffered(bad_gateway_response());
+                        }
+                    },
                     Ok(Err(_)) => {
                         stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                         return DispatchResponse::Buffered(bad_gateway_response());
@@ -3654,8 +3640,13 @@ async fn read_upstream_http1_dispatch(
 
         // Không có Content-Length (hoặc chunked nhỏ <= ngưỡng): đọc đến EOF/chunk 0 với per-read idle timeout
         if is_chunked {
-            match read_chunked_http1_body(&mut stream, &mut body_acc, max_response_bytes, read_timeout)
-                .await
+            match read_chunked_http1_body(
+                &mut stream,
+                &mut body_acc,
+                max_response_bytes,
+                read_timeout,
+            )
+            .await
             {
                 Ok(decoded) => {
                     return DispatchResponse::Buffered(HttpResponsePayload {
@@ -3916,8 +3907,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let Ok(norm_path) = normalize_and_decode_uri_path(&req.path) else {
-        write_simple_http1_error(&mut client_stream, StatusCode::BAD_REQUEST, "400 Bad Request")
-            .await?;
+        write_simple_http1_error(
+            &mut client_stream,
+            StatusCode::BAD_REQUEST,
+            "400 Bad Request",
+        )
+        .await?;
         return Ok(());
     };
 
@@ -3947,8 +3942,12 @@ where
             return Ok(());
         }
         Err(_) => {
-            write_simple_http1_error(&mut client_stream, StatusCode::BAD_GATEWAY, "502 Bad Gateway")
-                .await?;
+            write_simple_http1_error(
+                &mut client_stream,
+                StatusCode::BAD_GATEWAY,
+                "502 Bad Gateway",
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -3956,8 +3955,12 @@ where
     let lower_up = upstream_addr.trim().to_ascii_lowercase();
     if lower_up.starts_with("https://") || lower_up.starts_with("wss://") {
         warn!(upstream = %upstream_addr, "WebSocket TLS upstream chưa hỗ trợ");
-        write_simple_http1_error(&mut client_stream, StatusCode::BAD_GATEWAY, "502 Bad Gateway")
-            .await?;
+        write_simple_http1_error(
+            &mut client_stream,
+            StatusCode::BAD_GATEWAY,
+            "502 Bad Gateway",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3965,21 +3968,20 @@ where
     let idle_timeout = Duration::from_millis(cfg.proxy_read_timeout_ms.max(60_000));
 
     if let Some(sock_path) = upstream_addr.strip_prefix("unix:") {
-        let mut upstream = match tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path))
-            .await
-        {
-            Ok(Ok(s)) => s,
-            _ => {
-                warn!(upstream = %sock_path, "WebSocket Unix upstream connect failed");
-                write_simple_http1_error(
-                    &mut client_stream,
-                    StatusCode::BAD_GATEWAY,
-                    "502 Bad Gateway",
-                )
-                .await?;
-                return Ok(());
-            }
-        };
+        let mut upstream =
+            match tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path)).await {
+                Ok(Ok(s)) => s,
+                _ => {
+                    warn!(upstream = %sock_path, "WebSocket Unix upstream connect failed");
+                    write_simple_http1_error(
+                        &mut client_stream,
+                        StatusCode::BAD_GATEWAY,
+                        "502 Bad Gateway",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
         let handshake_bytes =
             build_upstream_http1_request(&req, cfg, &upstream_addr, true, true, true);
         upstream.write_all(&handshake_bytes).await?;
@@ -4003,8 +4005,12 @@ where
 
     if !is_safe_tcp_upstream(clean_tcp_addr) {
         warn!(upstream = %clean_tcp_addr, "Blocked unsafe WebSocket upstream by SSRF policy");
-        write_simple_http1_error(&mut client_stream, StatusCode::BAD_GATEWAY, "502 Bad Gateway")
-            .await?;
+        write_simple_http1_error(
+            &mut client_stream,
+            StatusCode::BAD_GATEWAY,
+            "502 Bad Gateway",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -4036,8 +4042,7 @@ where
     }
     let _ = upstream.set_nodelay(true);
 
-    let handshake_bytes =
-        build_upstream_http1_request(&req, cfg, clean_tcp_addr, true, true, true);
+    let handshake_bytes = build_upstream_http1_request(&req, cfg, clean_tcp_addr, true, true, true);
     upstream.write_all(&handshake_bytes).await?;
     if !leftover_buf.is_empty() {
         upstream.write_all(&leftover_buf).await?;
@@ -4058,9 +4063,7 @@ where
 
 fn sanitize_header_name(raw: &str) -> String {
     raw.chars()
-        .filter(|&c| {
-            c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
-        })
+        .filter(|&c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
         .collect()
 }
 
@@ -4188,11 +4191,12 @@ fn decode_chunked_body(raw: &[u8], max_size: usize) -> std::result::Result<Bytes
                 if rel == 0 {
                     return Ok(out.freeze());
                 }
-                trailer_consumed = trailer_consumed
-                    .checked_add(rel + 2)
-                    .ok_or(ChunkReadError::MalformedChunk(
-                        "400 Bad Request: Chunk Trailers Overflow",
-                    ))?;
+                trailer_consumed =
+                    trailer_consumed
+                        .checked_add(rel + 2)
+                        .ok_or(ChunkReadError::MalformedChunk(
+                            "400 Bad Request: Chunk Trailers Overflow",
+                        ))?;
                 if trailer_consumed > 8192 {
                     return Err(ChunkReadError::MalformedChunk(
                         "400 Bad Request: Chunk Trailers Exceed Limit",
@@ -4305,13 +4309,12 @@ where
                             "400 Bad Request: Chunk Trailers Too Large",
                         ));
                     }
-                    let n = match tokio::time::timeout(step_timeout, stream.read_buf(read_buf))
-                        .await
-                    {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(e)) => return Err(ChunkReadError::IoError(e.to_string())),
-                        Err(_) => return Err(ChunkReadError::Timeout),
-                    };
+                    let n =
+                        match tokio::time::timeout(step_timeout, stream.read_buf(read_buf)).await {
+                            Ok(Ok(n)) => n,
+                            Ok(Err(e)) => return Err(ChunkReadError::IoError(e.to_string())),
+                            Err(_) => return Err(ChunkReadError::Timeout),
+                        };
                     if n == 0 {
                         return Err(ChunkReadError::MalformedChunk(
                             "400 Bad Request: Missing Terminating CRLF After Zero Chunk",
@@ -4323,11 +4326,9 @@ where
                 if pos == 0 {
                     break;
                 }
-                trailer_bytes_consumed = trailer_bytes_consumed
-                    .checked_add(pos + 2)
-                    .ok_or(ChunkReadError::MalformedChunk(
-                        "400 Bad Request: Chunk Trailers Exceed Limit",
-                    ))?;
+                trailer_bytes_consumed = trailer_bytes_consumed.checked_add(pos + 2).ok_or(
+                    ChunkReadError::MalformedChunk("400 Bad Request: Chunk Trailers Exceed Limit"),
+                )?;
                 if trailer_bytes_consumed > 8192 {
                     return Err(ChunkReadError::MalformedChunk(
                         "400 Bad Request: Chunk Trailers Exceed Limit",
@@ -4409,7 +4410,11 @@ fn format_http1_head(
     // P1-8: Bỏ h3-29 khỏi Alt-Svc, chỉ quảng bá h3 chuẩn
     if emit_alt_svc {
         head.extend_from_slice(
-            format!("Alt-Svc: h3=\":{https_port}\"; ma={}\r\n", cfg.alt_svc_max_age).as_bytes(),
+            format!(
+                "Alt-Svc: h3=\":{https_port}\"; ma={}\r\n",
+                cfg.alt_svc_max_age
+            )
+            .as_bytes(),
         );
     }
 
@@ -4665,8 +4670,10 @@ where
             upstream_chunked,
         } => {
             let suppressed = should_suppress_body(method, status);
-            let use_chunked = !suppressed && known_content_length.is_none() && version_is_11 && keep_alive;
-            let eff_keep_alive = keep_alive && (suppressed || known_content_length.is_some() || use_chunked);
+            let use_chunked =
+                !suppressed && known_content_length.is_none() && version_is_11 && keep_alive;
+            let eff_keep_alive =
+                keep_alive && (suppressed || known_content_length.is_some() || use_chunked);
             let head = format_http1_head(
                 status,
                 &headers,
@@ -4755,7 +4762,9 @@ where
     } else {
         stream.write_all(chunk).await?;
     }
-    stats.bytes_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    stats
+        .bytes_sent
+        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
     stream.flush().await?;
     Ok(())
 }
@@ -4771,10 +4780,9 @@ fn build_h2_or_h3_response(
     let https_port = cfg.https_port();
     if let Some(hmap) = builder.headers_mut() {
         if emit_alt_svc {
-            if let Ok(hv) = HeaderValue::from_str(&format!(
-                "h3=\":{https_port}\"; ma={}",
-                cfg.alt_svc_max_age
-            )) {
+            if let Ok(hv) =
+                HeaderValue::from_str(&format!("h3=\":{https_port}\"; ma={}", cfg.alt_svc_max_age))
+            {
                 hmap.append(HeaderName::from_static("alt-svc"), hv);
             }
         }
@@ -4862,7 +4870,10 @@ async fn send_h2_dispatch_response(
                                             remaining -= n as u64;
                                             let is_end = remaining == 0;
                                             if send_stream
-                                                .send_data(Bytes::copy_from_slice(&buf[..n]), is_end)
+                                                .send_data(
+                                                    Bytes::copy_from_slice(&buf[..n]),
+                                                    is_end,
+                                                )
                                                 .is_err()
                                             {
                                                 break;
@@ -4973,13 +4984,9 @@ async fn send_h3_dispatch_response(
 ) {
     match resp {
         DispatchResponse::Buffered(p) => {
-            if let Ok(response) = build_h2_or_h3_response(
-                p.status,
-                &p.headers,
-                Some(p.body.len() as u64),
-                cfg,
-                false,
-            ) {
+            if let Ok(response) =
+                build_h2_or_h3_response(p.status, &p.headers, Some(p.body.len() as u64), cfg, false)
+            {
                 if stream.send_response(response).await.is_ok() {
                     if !should_suppress_body(method, p.status) && !p.body.is_empty() {
                         let body_len = p.body.len() as u64;
@@ -5237,7 +5244,8 @@ mod tests {
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Content-Length".to_string(), "12".to_string()),
         ];
-        let (script_part, path_info) = split_php_script_and_path_info("/app.php/users/profile").unwrap();
+        let (script_part, path_info) =
+            split_php_script_and_path_info("/app.php/users/profile").unwrap();
         assert_eq!(script_part, "/app.php");
         assert_eq!(path_info, Some("/users/profile"));
 
@@ -5255,11 +5263,17 @@ mod tests {
         assert!(!params.iter().any(|(k, _)| k == "HTTP_CONTENT_TYPE"));
         assert!(!params.iter().any(|(k, _)| k == "HTTP_CONTENT_LENGTH"));
         assert_eq!(
-            params.iter().find(|(k, _)| k == "HTTP_COOKIE").map(|(_, v)| v.as_str()),
+            params
+                .iter()
+                .find(|(k, _)| k == "HTTP_COOKIE")
+                .map(|(_, v)| v.as_str()),
             Some("a=1; b=2")
         );
         assert_eq!(
-            params.iter().find(|(k, _)| k == "PATH_INFO").map(|(_, v)| v.as_str()),
+            params
+                .iter()
+                .find(|(k, _)| k == "PATH_INFO")
+                .map(|(_, v)| v.as_str()),
             Some("/users/profile")
         );
         assert_eq!(
@@ -5275,7 +5289,8 @@ mod tests {
     async fn test_p0_4_strict_chunked_decoder_rejects_overflow_and_malformed() {
         let mut cursor = std::io::Cursor::new(b"ZZ\r\nsmuggled\r\n0\r\n\r\n".to_vec());
         let mut buf = BytesMut::new();
-        let res = read_chunked_http1_body(&mut cursor, &mut buf, 1024, Duration::from_secs(2)).await;
+        let res =
+            read_chunked_http1_body(&mut cursor, &mut buf, 1024, Duration::from_secs(2)).await;
         assert!(matches!(res, Err(ChunkReadError::MalformedChunk(_))));
 
         // Chunk hợp lệ theo sau bởi chunk overflow FFFFFFFFFFFFFFF0
@@ -5299,8 +5314,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_strict_chunked_decoder_valid_chunks() {
-        let mut cursor =
-            std::io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec());
+        let mut cursor = std::io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec());
         let mut buf = BytesMut::new();
         let res = read_chunked_http1_body(&mut cursor, &mut buf, 1024, Duration::from_secs(2))
             .await
@@ -5351,9 +5365,18 @@ mod tests {
     #[test]
     fn test_p0_9_accept_encoding_qvalue_and_vary() {
         let comp = CompressionConfig::default();
-        assert_eq!(select_best_compression_encoding("zstd;q=0, br;q=0.8", &comp), Some((ContentEncoding::Brotli, "br")));
-        assert_eq!(select_best_compression_encoding("zstd;q=0, br;q=0", &comp), None);
-        assert_eq!(select_best_compression_encoding("br;q=0.5, zstd;q=1.0", &comp), Some((ContentEncoding::Zstd, "zstd")));
+        assert_eq!(
+            select_best_compression_encoding("zstd;q=0, br;q=0.8", &comp),
+            Some((ContentEncoding::Brotli, "br"))
+        );
+        assert_eq!(
+            select_best_compression_encoding("zstd;q=0, br;q=0", &comp),
+            None
+        );
+        assert_eq!(
+            select_best_compression_encoding("br;q=0.5, zstd;q=1.0", &comp),
+            Some((ContentEncoding::Zstd, "zstd"))
+        );
     }
 
     #[test]
