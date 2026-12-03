@@ -21,6 +21,7 @@ ferrousx-proxy = { path = "../ferrousx-proxy" }
 ferrousx-panel = { path = "../ferrousx-panel" }
 tokio.workspace = true
 rustls.workspace = true
+tokio-rustls.workspace = true
 quinn.workspace = true
 rustls-pemfile.workspace = true
 rcgen.workspace = true
@@ -32,3 +33,4 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+toml.workspace = true

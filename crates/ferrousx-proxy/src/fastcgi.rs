@@ -341,7 +341,7 @@ where
 {
     let mut stdout_data = Vec::with_capacity(8192);
     let mut header = [0u8; 8];
-    let mut saw_end_request = false;
+    let saw_end_request: bool;
 
     loop {
         match tokio::time::timeout(step_timeout, stream.read_exact(&mut header)).await {

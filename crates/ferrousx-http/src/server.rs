@@ -4657,7 +4657,7 @@ where
         DispatchResponse::UpstreamStream {
             status,
             headers,
-            mut stream: up_stream,
+            stream: mut up_stream,
             initial_bytes,
             known_content_length,
             max_bytes,
@@ -4880,7 +4880,7 @@ async fn send_h2_dispatch_response(
         DispatchResponse::UpstreamStream {
             status,
             headers,
-            mut stream: up_stream,
+            stream: mut up_stream,
             initial_bytes,
             known_content_length,
             max_bytes,
@@ -5032,7 +5032,7 @@ async fn send_h3_dispatch_response(
         DispatchResponse::UpstreamStream {
             status,
             headers,
-            mut stream: up_stream,
+            stream: mut up_stream,
             initial_bytes,
             known_content_length,
             max_bytes,
