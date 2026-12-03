@@ -2,8 +2,8 @@
 //! Hệ thống Middleware Hook Pipeline (Request Filter -> Header Rewriter ->
 //! Zstd/Brotli Compressor -> P2C Upstream Load Balancer) và hỗ trợ đa giao thức Backend.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use async_compression::tokio::write::{BrotliEncoder, ZstdEncoder};
 use bumpalo::Bump;
@@ -288,7 +288,11 @@ impl UpstreamBalancer {
             LoadBalanceAlgorithm::PowerOfTwoChoices => {
                 let idx_a = (seed as usize) % len;
                 let idx_b = ((seed.rotate_right(17) ^ 0x9E3779B97F4A7C15) as usize) % len;
-                let idx_b = if idx_a == idx_b { (idx_a + 1) % len } else { idx_b };
+                let idx_b = if idx_a == idx_b {
+                    (idx_a + 1) % len
+                } else {
+                    idx_b
+                };
 
                 let node_a = &self.nodes[idx_a];
                 let node_b = &self.nodes[idx_b];
@@ -329,8 +333,8 @@ pub fn encode_fastcgi_begin_request(request_id: u16, keep_conn: bool) -> Bytes {
     buf.put_u8(FCGI_BEGIN_REQUEST);
     buf.put_u16(request_id);
     buf.put_u16(8); // contentLength = 8 bytes
-    buf.put_u8(0);  // paddingLength = 0
-    buf.put_u8(0);  // reserved
+    buf.put_u8(0); // paddingLength = 0
+    buf.put_u8(0); // reserved
 
     // 8-byte BeginRequestBody
     buf.put_u16(FCGI_RESPONDER);
@@ -341,10 +345,7 @@ pub fn encode_fastcgi_begin_request(request_id: u16, keep_conn: bool) -> Bytes {
 }
 
 /// Đóng gói bản tin FCGI_PARAMS chia chunk <= 60 KiB để không bao giờ bị cắt `u16` khi params > 65535 bytes
-pub fn encode_fastcgi_params_record(
-    request_id: u16,
-    params: &[(&str, &str)],
-) -> Bytes {
+pub fn encode_fastcgi_params_record(request_id: u16, params: &[(&str, &str)]) -> Bytes {
     const FCGI_VERSION_1: u8 = 1;
     const FCGI_PARAMS: u8 = 4;
 
@@ -411,24 +412,48 @@ impl CgiEnvironment {
     ) -> Vec<(&'static str, String)> {
         vec![
             ("GATEWAY_INTERFACE", "CGI/1.1".to_string()),
-            ("SERVER_SOFTWARE", "FerrousX/1.0.0 (Rust Edition 2024)".to_string()),
+            (
+                "SERVER_SOFTWARE",
+                "FerrousX/1.0.0 (Rust Edition 2024)".to_string(),
+            ),
             ("QUERY_STRING", query_string.to_string()),
             ("REQUEST_METHOD", method.to_string()),
             ("CONTENT_TYPE", "".to_string()),
             ("CONTENT_LENGTH", "".to_string()),
             ("SCRIPT_FILENAME", script_filename.to_string()),
             ("SCRIPT_NAME", uri_path.to_string()),
-            ("REQUEST_URI", if query_string.is_empty() { uri_path.to_string() } else { format!("{uri_path}?{query_string}") }),
+            (
+                "REQUEST_URI",
+                if query_string.is_empty() {
+                    uri_path.to_string()
+                } else {
+                    format!("{uri_path}?{query_string}")
+                },
+            ),
             ("DOCUMENT_URI", uri_path.to_string()),
             ("DOCUMENT_ROOT", doc_root.to_string()),
             ("SERVER_PROTOCOL", "HTTP/2.0".to_string()),
             ("REMOTE_ADDR", client_ip.to_string()),
             ("REMOTE_PORT", "443".to_string()),
             ("SERVER_ADDR", "127.0.0.1".to_string()),
-            ("SERVER_PORT", if is_https { "443".to_string() } else { "80".to_string() }),
+            (
+                "SERVER_PORT",
+                if is_https {
+                    "443".to_string()
+                } else {
+                    "80".to_string()
+                },
+            ),
             ("SERVER_NAME", server_name.to_string()),
             ("REDIRECT_STATUS", "200".to_string()),
-            ("HTTPS", if is_https { "on".to_string() } else { "off".to_string() }),
+            (
+                "HTTPS",
+                if is_https {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                },
+            ),
         ]
     }
 }
@@ -582,7 +607,8 @@ impl CircuitBreaker {
     /// Ghi nhận lỗi 502/503/504 từ Upstream
     pub fn on_failure(&self, now_ms: u64) {
         self.consecutive_failures.fetch_add(1, Ordering::AcqRel);
-        self.last_failure_timestamp_ms.store(now_ms, Ordering::Release);
+        self.last_failure_timestamp_ms
+            .store(now_ms, Ordering::Release);
         self.half_open_probing.store(false, Ordering::Release);
     }
 }
@@ -652,7 +678,11 @@ mod tests {
     fn test_maglev_and_unhealthy_node_skipping() {
         let balancer = UpstreamBalancer::new(
             LoadBalanceAlgorithm::MaglevConsistentHash,
-            vec!["127.0.0.1:8001".into(), "127.0.0.1:8002".into(), "127.0.0.1:8003".into()],
+            vec![
+                "127.0.0.1:8001".into(),
+                "127.0.0.1:8002".into(),
+                "127.0.0.1:8003".into(),
+            ],
         );
         let first = balancer.pick_healthy_node(42, 1000).unwrap();
         let second = balancer.pick_healthy_node(42, 1000).unwrap();
@@ -665,10 +695,22 @@ mod tests {
 
     #[test]
     fn test_mime_detector_case_insensitive_and_extended() {
-        assert_eq!(MimeDetector::get_mime_type("HTML"), "text/html; charset=utf-8");
-        assert_eq!(MimeDetector::get_mime_type("webmanifest"), "application/manifest+json");
-        assert_eq!(MimeDetector::get_mime_type("csv"), "text/csv; charset=utf-8");
-        assert_eq!(MimeDetector::get_mime_type("map"), "application/json; charset=utf-8");
+        assert_eq!(
+            MimeDetector::get_mime_type("HTML"),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            MimeDetector::get_mime_type("webmanifest"),
+            "application/manifest+json"
+        );
+        assert_eq!(
+            MimeDetector::get_mime_type("csv"),
+            "text/csv; charset=utf-8"
+        );
+        assert_eq!(
+            MimeDetector::get_mime_type("map"),
+            "application/json; charset=utf-8"
+        );
     }
 
     #[test]
@@ -681,5 +723,3 @@ mod tests {
         assert_eq!(first_len, 60_000);
     }
 }
-
-

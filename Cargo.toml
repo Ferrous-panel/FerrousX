@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["FerrousX Systems Architecture Team"]
 license = "Apache-2.0"
 
@@ -44,7 +44,7 @@ rustls = { version = "0.23.22", default-features = false, features = [
 tokio-rustls = "0.26.1"
 rustls-pemfile = "2.2.0"
 rcgen = "0.13"
-quinn = { version = "0.11.6", default-features = false, features = [
+quinn = { version = "=0.11.6", default-features = false, features = [
     "runtime-tokio",
     "rustls",
     "ring",

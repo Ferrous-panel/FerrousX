@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
-use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
+use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -199,18 +199,13 @@ fn default_trusted_proxies() -> Vec<String> {
 // Cấu hình WAF, Rate Limit, Admin Auth & SSRF Protection
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WafMode {
     Off,
     Monitor,
+    #[default]
     Block,
-}
-
-impl Default for WafMode {
-    fn default() -> Self {
-        Self::Block
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,71 +305,70 @@ impl PanelAdminConfig {
         };
 
         // 1. Đọc /etc/ferrous-panel/admin.json nếu tồn tại
-        if json_path.exists() {
-            if let Ok(raw) = fs::read_to_string(json_path) {
-                if let Ok(parsed) = serde_json::from_str::<PanelAdminConfig>(&raw) {
-                    if !parsed.custom_domain.trim().is_empty() {
-                        cfg.custom_domain = parsed.custom_domain.trim().to_string();
-                    }
-                    if parsed.panel_port != 0 {
-                        cfg.panel_port = parsed.panel_port;
-                    }
-                    if !parsed.security_entrance.trim().is_empty() {
-                        cfg.security_entrance = parsed.security_entrance.trim().to_string();
-                    }
-                    if !parsed.panel_host.trim().is_empty() {
-                        cfg.panel_host = parsed.panel_host.trim().to_string();
-                    }
-                }
+        if json_path.exists()
+            && let Ok(raw) = fs::read_to_string(json_path)
+            && let Ok(parsed) = serde_json::from_str::<PanelAdminConfig>(&raw)
+        {
+            if !parsed.custom_domain.trim().is_empty() {
+                cfg.custom_domain = parsed.custom_domain.trim().to_string();
+            }
+            if parsed.panel_port != 0 {
+                cfg.panel_port = parsed.panel_port;
+            }
+            if !parsed.security_entrance.trim().is_empty() {
+                cfg.security_entrance = parsed.security_entrance.trim().to_string();
+            }
+            if !parsed.panel_host.trim().is_empty() {
+                cfg.panel_host = parsed.panel_host.trim().to_string();
             }
         }
 
         // 2. Đọc /etc/ferrous-panel/panel.env (Ferrous-Panel v2.5.0 Actix-Web Control Plane)
-        if env_path.exists() {
-            if let Ok(raw) = fs::read_to_string(env_path) {
-                for line in raw.lines() {
-                    let trimmed = line.split('#').next().unwrap_or("").trim();
-                    if trimmed.is_empty() {
-                        continue;
+        if env_path.exists()
+            && let Ok(raw) = fs::read_to_string(env_path)
+        {
+            for line in raw.lines() {
+                let trimmed = line.split('#').next().unwrap_or("").trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                match key {
+                    "FERROUS_BIND" if !val.is_empty() => {
+                        cfg.panel_host = if val == "0.0.0.0" {
+                            "127.0.0.1".to_string()
+                        } else {
+                            val.to_string()
+                        };
                     }
-                    let Some((k, v)) = trimmed.split_once('=') else {
-                        continue;
-                    };
-                    let key = k.trim();
-                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-                    match key {
-                        "FERROUS_BIND" if !val.is_empty() => {
-                            cfg.panel_host = if val == "0.0.0.0" {
-                                "127.0.0.1".to_string()
-                            } else {
-                                val.to_string()
-                            };
+                    "FERROUS_PORT" => {
+                        if let Ok(port) = val.parse::<u16>()
+                            && port != 0
+                        {
+                            cfg.panel_port = port;
                         }
-                        "FERROUS_PORT" => {
-                            if let Ok(port) = val.parse::<u16>() {
-                                if port != 0 {
-                                    cfg.panel_port = port;
-                                }
-                            }
-                        }
-                        "FERROUS_SECURITY_ENTRANCE" if !val.is_empty() => {
-                            cfg.security_entrance = if val.starts_with('/') {
-                                val.to_string()
-                            } else {
-                                format!("/{val}")
-                            };
-                        }
-                        "FERROUS_CUSTOM_DOMAIN" | "CUSTOM_DOMAIN" if !val.is_empty() => {
-                            cfg.custom_domain = val.to_string();
-                        }
-                        "FERROUS_DATA_DIR" if !val.is_empty() => {
-                            cfg.data_dir = val.to_string();
-                        }
-                        "FERROUS_WWWROOT" if !val.is_empty() => {
-                            cfg.wwwroot = val.to_string();
-                        }
-                        _ => {}
                     }
+                    "FERROUS_SECURITY_ENTRANCE" if !val.is_empty() => {
+                        cfg.security_entrance = if val.starts_with('/') {
+                            val.to_string()
+                        } else {
+                            format!("/{val}")
+                        };
+                    }
+                    "FERROUS_CUSTOM_DOMAIN" | "CUSTOM_DOMAIN" if !val.is_empty() => {
+                        cfg.custom_domain = val.to_string();
+                    }
+                    "FERROUS_DATA_DIR" if !val.is_empty() => {
+                        cfg.data_dir = val.to_string();
+                    }
+                    "FERROUS_WWWROOT" if !val.is_empty() => {
+                        cfg.wwwroot = val.to_string();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -870,15 +864,14 @@ impl ServerConfig {
             if let Some((net_str, mask_str)) = trimmed.split_once('/') {
                 if let (Ok(net_ip), Ok(prefix_len)) =
                     (net_str.parse::<IpAddr>(), mask_str.parse::<u8>())
+                    && ip_in_cidr(peer_ip, net_ip, prefix_len)
                 {
-                    if ip_in_cidr(peer_ip, net_ip, prefix_len) {
-                        return true;
-                    }
-                }
-            } else if let Ok(exact_ip) = trimmed.parse::<IpAddr>() {
-                if peer_ip == exact_ip {
                     return true;
                 }
+            } else if let Ok(exact_ip) = trimmed.parse::<IpAddr>()
+                && peer_ip == exact_ip
+            {
+                return true;
             }
         }
         false
@@ -917,8 +910,7 @@ impl ServerConfig {
         if let Some(v) = lookup("FERROUSX_PHPMYADMIN_UPSTREAM") {
             self.phpmyadmin_upstream = v;
         }
-        if let Some(b) =
-            lookup("FERROUSX_ENABLE_DYNAMIC_WWWROOT").and_then(|s| parse_env_bool(&s))
+        if let Some(b) = lookup("FERROUSX_ENABLE_DYNAMIC_WWWROOT").and_then(|s| parse_env_bool(&s))
         {
             self.enable_dynamic_wwwroot_host = b;
         }
@@ -990,11 +982,7 @@ pub fn parse_env_content(raw: &str) -> HashMap<String, String> {
             continue;
         };
         let key = k.trim();
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             continue;
         }
         let val_raw = v.trim();
@@ -1528,7 +1516,9 @@ impl ConfigManager {
         }
 
         if cfg.tls.enable_zero_rtt {
-            warn!("CẢNH BÁO BẢO MẬT: tls.enable_zero_rtt đang bật. FerrousX sẽ chặn các phương thức non-idempotent (POST/PUT/DELETE/PATCH) trên 0-RTT early data để chống Replay Attack.");
+            warn!(
+                "CẢNH BÁO BẢO MẬT: tls.enable_zero_rtt đang bật. FerrousX sẽ chặn các phương thức non-idempotent (POST/PUT/DELETE/PATCH) trên 0-RTT early data để chống Replay Attack."
+            );
         }
 
         cfg.sites_dir = validate_absolute_clean_path(&cfg.sites_dir, "sites_dir")?;
@@ -1837,13 +1827,13 @@ impl ConfigManager {
                 #[serde(default)]
                 vhosts: Vec<VirtualHost>,
             }
-            if let Ok(wrapper) = toml::from_str::<VhostFileWrapper>(&content) {
-                if !wrapper.vhosts.is_empty() {
-                    for vh in wrapper.vhosts {
-                        Self::upsert_vhost_vec(&mut cfg.vhosts, vh);
-                    }
-                    continue;
+            if let Ok(wrapper) = toml::from_str::<VhostFileWrapper>(&content)
+                && !wrapper.vhosts.is_empty()
+            {
+                for vh in wrapper.vhosts {
+                    Self::upsert_vhost_vec(&mut cfg.vhosts, vh);
                 }
+                continue;
             }
             if let Ok(vh) = toml::from_str::<VirtualHost>(&content) {
                 Self::upsert_vhost_vec(&mut cfg.vhosts, vh);
@@ -1946,13 +1936,7 @@ pub fn send_listening_fds(uds_stream: &UnixStream, fds: &[RawFd]) -> Result<(), 
     let iov = [IoSlice::new(payload)];
     let cmsg = [ControlMessage::ScmRights(fds)];
 
-    sendmsg::<()>(
-        uds_stream.as_raw_fd(),
-        &iov,
-        &cmsg,
-        MsgFlags::empty(),
-        None,
-    )?;
+    sendmsg::<()>(uds_stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)?;
     info!(
         count = fds.len(),
         "Đã chuyển giao thành công các socket FD qua SCM_RIGHTS"
@@ -2028,7 +2012,8 @@ mod tests {
     #[test]
     fn test_default_conf_toml_parses_completely() {
         let raw = include_str!("../../../conf/ferrousx.toml");
-        let parsed: ServerConfig = toml::from_str(raw).expect("conf/ferrousx.toml must parse cleanly");
+        let parsed: ServerConfig =
+            toml::from_str(raw).expect("conf/ferrousx.toml must parse cleanly");
         assert_eq!(parsed.bind_http_addr, "0.0.0.0:80");
         assert_eq!(parsed.bind_https_addr, "0.0.0.0:443");
         assert!(parsed.enable_http3_quic);
@@ -2088,7 +2073,10 @@ INVALID KEY=123
             parsed.get("FERROUSX_WAF_MODE").map(String::as_str),
             Some("monitor")
         );
-        assert_eq!(parsed.get("FERROUSX_WORKERS").map(String::as_str), Some("4"));
+        assert_eq!(
+            parsed.get("FERROUSX_WORKERS").map(String::as_str),
+            Some("4")
+        );
         assert_eq!(
             parsed.get("RUST_LOG").map(String::as_str),
             Some("ferrousx=debug")

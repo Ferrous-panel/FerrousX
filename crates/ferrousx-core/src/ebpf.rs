@@ -35,6 +35,12 @@ pub struct XdpPerCpuMetrics {
     pub quic_dcid_routed: AtomicU64,
 }
 
+impl Default for XdpPerCpuMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl XdpPerCpuMetrics {
     pub const fn new() -> Self {
         Self {
@@ -211,12 +217,8 @@ impl EbpfPacketSteerer {
         }
 
         // Kiểm tra địa chỉ IP nguồn tại offset 26..30 của khung Ethernet IPv4
-        let src_ip = u32::from_be_bytes([
-            raw_frame[26],
-            raw_frame[27],
-            raw_frame[28],
-            raw_frame[29],
-        ]);
+        let src_ip =
+            u32::from_be_bytes([raw_frame[26], raw_frame[27], raw_frame[28], raw_frame[29]]);
 
         // Kiểm tra danh sách chặn DDoS O(1)
         if blocked_ipv4_list.contains(&src_ip) {

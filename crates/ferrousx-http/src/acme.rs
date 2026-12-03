@@ -29,7 +29,9 @@ impl CachedCertificateEntry {
     #[inline]
     pub fn should_renew(&self) -> bool {
         let elapsed = self.issued_at.elapsed();
-        let renew_threshold = self.expires_in.saturating_sub(Duration::from_secs(30 * 86400));
+        let renew_threshold = self
+            .expires_in
+            .saturating_sub(Duration::from_secs(30 * 86400));
         elapsed >= renew_threshold
     }
 }

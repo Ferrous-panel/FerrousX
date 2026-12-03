@@ -19,7 +19,7 @@ use ferrousx_config::config::ConfigManager;
 
 use crate::ebpf::EbpfPacketSteerer;
 use crate::metrics::EngineRuntimeStats;
-use crate::numa::{detect_cpu_numa_node, HugePageArenaBuffer};
+use crate::numa::{HugePageArenaBuffer, detect_cpu_numa_node};
 
 /// Ngữ cảnh độc lập của từng Worker (Shared-Nothing Context).
 pub struct WorkerContext {
@@ -139,8 +139,6 @@ pub fn bind_reusable_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSoc
     Ok(socket.into())
 }
 
-
-
 /// Kích hoạt UDP Generic Receive Offload (UDP_GRO) và Generic Segmentation Offload (UDP_SEGMENT)
 #[cfg(target_os = "linux")]
 fn configure_udp_gro_gso(fd: libc::c_int) {
@@ -191,9 +189,8 @@ where
         + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + 'static,
 {
-    let available_cores = core_affinity::get_core_ids().unwrap_or_else(|| {
-        (0..4).map(|id| CoreId { id }).collect()
-    });
+    let available_cores =
+        core_affinity::get_core_ids().unwrap_or_else(|| (0..4).map(|id| CoreId { id }).collect());
 
     let cfg = config_mgr.current();
     let num_workers = if cfg.worker_threads == 0 {
@@ -202,18 +199,24 @@ where
         cfg.worker_threads.min(available_cores.len())
     };
 
-    let http_addr: SocketAddr = cfg
-        .effective_http_addr()
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bind_http_addr không hợp lệ: {e}")))?;
-    let https_addr: SocketAddr = cfg
-        .effective_https_addr()
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bind_https_addr không hợp lệ: {e}")))?;
-    let udp_addr: SocketAddr = cfg
-        .bind_udp_addr
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bind_udp_addr không hợp lệ: {e}")))?;
+    let http_addr: SocketAddr = cfg.effective_http_addr().parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bind_http_addr không hợp lệ: {e}"),
+        )
+    })?;
+    let https_addr: SocketAddr = cfg.effective_https_addr().parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bind_https_addr không hợp lệ: {e}"),
+        )
+    })?;
+    let udp_addr: SocketAddr = cfg.bind_udp_addr.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bind_udp_addr không hợp lệ: {e}"),
+        )
+    })?;
     let enable_quic = cfg.enable_http3_quic;
 
     let worker_entry = Arc::new(worker_entry);
@@ -228,16 +231,10 @@ where
         let entry_clone = Arc::clone(&worker_entry);
 
         // Mỗi Worker tự mở socket riêng trên cùng địa chỉ/cổng nhờ SO_REUSEPORT
-        let http_listener = bind_reusable_tcp_listener(
-            http_addr,
-            num_workers as u32,
-            worker_id == 0,
-        )?;
-        let https_listener = bind_reusable_tcp_listener(
-            https_addr,
-            num_workers as u32,
-            worker_id == 0,
-        )?;
+        let http_listener =
+            bind_reusable_tcp_listener(http_addr, num_workers as u32, worker_id == 0)?;
+        let https_listener =
+            bind_reusable_tcp_listener(https_addr, num_workers as u32, worker_id == 0)?;
         let udp_socket = if enable_quic {
             match bind_reusable_udp_socket(udp_addr) {
                 Ok(sock) => Some(sock),
@@ -256,32 +253,31 @@ where
         };
 
         let thread_name = format!("ferrousx-wkr-{worker_id:02}");
-        let handle = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                if !core_affinity::set_for_current(core_id) {
-                    error!(worker_id, core = core_id.id, "Không thể gắn core_affinity");
-                } else {
-                    info!(
-                        worker_id,
-                        cpu_core = core_id.id,
-                        "Đã ghim cứng Worker vào lõi CPU (Shared-Nothing Architecture)"
-                    );
+        let handle = thread::Builder::new().name(thread_name).spawn(move || {
+            if !core_affinity::set_for_current(core_id) {
+                error!(worker_id, core = core_id.id, "Không thể gắn core_affinity");
+            } else {
+                info!(
+                    worker_id,
+                    cpu_core = core_id.id,
+                    "Đã ghim cứng Worker vào lõi CPU (Shared-Nothing Architecture)"
+                );
+            }
+
+            let ctx = WorkerContext::new(worker_id, core_id, num_workers, cfg_clone, stats_clone);
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Không thể khởi tạo current_thread runtime cho Worker");
+
+            runtime.block_on(async move {
+                if let Err(err) = entry_clone(ctx, http_listener, https_listener, udp_socket).await
+                {
+                    error!(worker_id, error = %err, "Vòng lặp Worker dừng đột ngột");
                 }
-
-                let ctx = WorkerContext::new(worker_id, core_id, num_workers, cfg_clone, stats_clone);
-
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("Không thể khởi tạo current_thread runtime cho Worker");
-
-                runtime.block_on(async move {
-                    if let Err(err) = entry_clone(ctx, http_listener, https_listener, udp_socket).await {
-                        error!(worker_id, error = %err, "Vòng lặp Worker dừng đột ngột");
-                    }
-                });
-            })?;
+            });
+        })?;
 
         handles.push(handle);
     }

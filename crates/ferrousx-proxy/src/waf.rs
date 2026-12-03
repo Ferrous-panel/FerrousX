@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ahash::RandomState;
@@ -99,7 +99,12 @@ pub struct GcraRateLimiter {
 
 impl GcraRateLimiter {
     pub fn new(requests_per_sec: u64, burst_capacity: u64) -> Self {
-        Self::with_limits(requests_per_sec, burst_capacity, 65_536, Duration::from_secs(300))
+        Self::with_limits(
+            requests_per_sec,
+            burst_capacity,
+            65_536,
+            Duration::from_secs(300),
+        )
     }
 
     pub fn with_limits(
@@ -178,7 +183,8 @@ impl GcraRateLimiter {
 
         inner.ops_since_sweep = inner.ops_since_sweep.saturating_add(1);
         let sweep_interval = (self.entry_ttl / 2).max(Duration::from_secs(10));
-        if inner.ops_since_sweep >= 256 || now.saturating_duration_since(inner.last_sweep) >= sweep_interval
+        if inner.ops_since_sweep >= 256
+            || now.saturating_duration_since(inner.last_sweep) >= sweep_interval
         {
             self.sweep_stale_entries(&mut inner, now);
         }
@@ -359,7 +365,8 @@ impl ZeroAllocWafEngine {
         if is_xss_payload(uri_path.as_bytes()) || is_xss_payload(&decoded_path) {
             return WafDecision::BlockCrossSiteScripting;
         }
-        if is_cmd_injection_payload(uri_path.as_bytes()) || is_cmd_injection_payload(&decoded_path) {
+        if is_cmd_injection_payload(uri_path.as_bytes()) || is_cmd_injection_payload(&decoded_path)
+        {
             return WafDecision::BlockCommandInjection;
         }
 
@@ -602,7 +609,14 @@ mod tests {
 
         // Tên file hợp lệ chứa `..` ở giữa không bị chặn nhầm
         assert_eq!(
-            waf.inspect_full_request(ip, "GET", "/files/a..b.txt", "name=report..v2.pdf", &[], &[]),
+            waf.inspect_full_request(
+                ip,
+                "GET",
+                "/files/a..b.txt",
+                "name=report..v2.pdf",
+                &[],
+                &[]
+            ),
             WafDecision::Allow
         );
 
@@ -616,7 +630,14 @@ mod tests {
             WafDecision::BlockCrossSiteScripting
         );
         assert_eq!(
-            waf.inspect_full_request(ip, "GET", "/index.php", "id=1%20UNION%20SELECT%201,2,3", &[], &[]),
+            waf.inspect_full_request(
+                ip,
+                "GET",
+                "/index.php",
+                "id=1%20UNION%20SELECT%201,2,3",
+                &[],
+                &[]
+            ),
             WafDecision::BlockSqlInjection
         );
         assert_eq!(

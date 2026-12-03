@@ -26,9 +26,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tracing::{error, info, warn};
 
-use ferrousx_config::config::{
-    load_default_env_map, resolve_env_var, ConfigManager, ServerConfig,
-};
+use ferrousx_config::config::{ConfigManager, ServerConfig, load_default_env_map, resolve_env_var};
 use ferrousx_core::metrics::EngineRuntimeStats;
 use ferrousx_core::worker::spawn_thread_per_core_workers;
 use ferrousx_http::acme::AcmeCertManager;
@@ -144,7 +142,10 @@ fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<Certified
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::symlink_metadata(key_path) {
             if meta.file_type().is_symlink() {
-                anyhow::bail!("refusing to load symlinked private key: {}", key_path.display());
+                anyhow::bail!(
+                    "refusing to load symlinked private key: {}",
+                    key_path.display()
+                );
             }
             let mode = meta.permissions().mode() & 0o777;
             if (mode & 0o077) != 0 {
@@ -286,11 +287,7 @@ fn validate_configuration_for_cli(path: &Path) -> Result<(usize, String, String)
     // Xác thực toàn bộ cặp chứng chỉ TLS trong sites/*.toml bằng rustls
     let _ = build_sni_cert_map(&cfg)?;
 
-    let site_count = cfg
-        .vhosts
-        .iter()
-        .filter(|v| v.server_name != "_")
-        .count();
+    let site_count = cfg.vhosts.iter().filter(|v| v.server_name != "_").count();
 
     Ok((site_count, http_addr.to_string(), https_addr.to_string()))
 }
@@ -370,8 +367,7 @@ fn main() -> Result<()> {
     // 4. Khởi tạo bộ đếm hiệu năng lock-free, ACME manager & TLS/QUIC (Dynamic SNI + ALPN h2,http/1.1)
     let stats = EngineRuntimeStats::new();
     let acme_mgr = Arc::new(AcmeCertManager::new("admin@localhost"));
-    let (tls_acceptor, quinn_server_cfg, sni_resolver) =
-        build_tls_and_quic_configs(&config_mgr)?;
+    let (tls_acceptor, quinn_server_cfg, sni_resolver) = build_tls_and_quic_configs(&config_mgr)?;
 
     // 5. Khởi chạy Control-Plane lắng nghe SIGHUP & File Watcher (sites/*.toml + panel.env + admin.json + ferrousx.toml)
     spawn_signal_reload_watcher(Arc::clone(&config_mgr), Arc::clone(&sni_resolver));
@@ -458,14 +454,8 @@ fn main() -> Result<()> {
 /// Sinh chứng chỉ TLS tự ký (Fallback SAN Certificate) bằng Rust thuần nếu chưa tồn tại,
 /// đảm bảo cổng 443 luôn khởi động thành công ngay lần chạy đầu tiên (tránh Cloudflare Error 521).
 fn ensure_tls_certificate(cert_path: &Path, key_path: &Path, custom_domain: &str) -> Result<()> {
-    let cert_ready = cert_path
-        .metadata()
-        .map(|m| m.len() > 0)
-        .unwrap_or(false);
-    let key_ready = key_path
-        .metadata()
-        .map(|m| m.len() > 0)
-        .unwrap_or(false);
+    let cert_ready = cert_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+    let key_ready = key_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
 
     if cert_ready && key_ready {
         return Ok(());

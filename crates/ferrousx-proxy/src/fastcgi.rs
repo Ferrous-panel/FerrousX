@@ -171,7 +171,9 @@ pub fn sanitize_fastcgi_params(params: &[(&str, String)]) -> Vec<(String, String
         let key_trimmed = k.trim();
         if key_trimmed.is_empty()
             || key_trimmed.eq_ignore_ascii_case("HTTP_PROXY")
-            || key_trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+            || key_trimmed
+                .bytes()
+                .any(|b| b == 0 || b == b'\r' || b == b'\n')
             || v.bytes().any(|b| b == 0)
         {
             continue;
@@ -235,8 +237,13 @@ pub async fn execute_fastcgi(
             .await
             .context("Timeout ghi FastCGI request")??;
         stream.flush().await?;
-        read_fastcgi_response(&mut stream, request_id, MAX_FASTCGI_RESPONSE_BYTES, io_step_timeout)
-            .await?
+        read_fastcgi_response(
+            &mut stream,
+            request_id,
+            MAX_FASTCGI_RESPONSE_BYTES,
+            io_step_timeout,
+        )
+        .await?
     } else if target_addr.starts_with('/') {
         let mut stream = tokio::time::timeout(connect_timeout, UnixStream::connect(target_addr))
             .await
@@ -246,8 +253,13 @@ pub async fn execute_fastcgi(
             .await
             .context("Timeout ghi FastCGI request")??;
         stream.flush().await?;
-        read_fastcgi_response(&mut stream, request_id, MAX_FASTCGI_RESPONSE_BYTES, io_step_timeout)
-            .await?
+        read_fastcgi_response(
+            &mut stream,
+            request_id,
+            MAX_FASTCGI_RESPONSE_BYTES,
+            io_step_timeout,
+        )
+        .await?
     } else {
         let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(target_addr))
             .await
@@ -258,8 +270,13 @@ pub async fn execute_fastcgi(
             .await
             .context("Timeout ghi FastCGI request")??;
         stream.flush().await?;
-        read_fastcgi_response(&mut stream, request_id, MAX_FASTCGI_RESPONSE_BYTES, io_step_timeout)
-            .await?
+        read_fastcgi_response(
+            &mut stream,
+            request_id,
+            MAX_FASTCGI_RESPONSE_BYTES,
+            io_step_timeout,
+        )
+        .await?
     };
 
     Ok(parse_cgi_output(&raw_output))
@@ -341,7 +358,7 @@ where
 {
     let mut stdout_data = Vec::with_capacity(8192);
     let mut header = [0u8; 8];
-    let mut saw_end_request = false;
+    let saw_end_request: bool;
 
     loop {
         match tokio::time::timeout(step_timeout, stream.read_exact(&mut header)).await {
@@ -507,8 +524,14 @@ mod tests {
 
     #[test]
     fn test_normalize_uri_and_safe_resolve_allows_double_dot_filename() {
-        assert_eq!(normalize_and_decode_uri_path("/anh%20dep.jpg").unwrap(), "/anh dep.jpg");
-        assert_eq!(normalize_and_decode_uri_path("/a//b/./c/../d").unwrap(), "/a/b/d");
+        assert_eq!(
+            normalize_and_decode_uri_path("/anh%20dep.jpg").unwrap(),
+            "/anh dep.jpg"
+        );
+        assert_eq!(
+            normalize_and_decode_uri_path("/a//b/./c/../d").unwrap(),
+            "/a/b/d"
+        );
         assert!(normalize_and_decode_uri_path("/%2fetc/passwd").is_err());
         assert!(normalize_and_decode_uri_path("/foo%00bar").is_err());
         assert!(normalize_and_decode_uri_path("/../../etc/passwd").is_err());
@@ -534,7 +557,12 @@ mod tests {
     async fn test_read_fastcgi_response_rejects_premature_eof() {
         // Chỉ có FCGI_STDOUT, thiếu FCGI_END_REQUEST -> phải trả Err
         let mut frame = BytesMut::new();
-        write_fcgi_record(&mut frame, FCGI_STDOUT, 1, b"Content-Type: text/plain\r\n\r\nhi");
+        write_fcgi_record(
+            &mut frame,
+            FCGI_STDOUT,
+            1,
+            b"Content-Type: text/plain\r\n\r\nhi",
+        );
         let mut cursor = std::io::Cursor::new(frame.to_vec());
         let res = read_fastcgi_response(&mut cursor, 1, 1024 * 1024, Duration::from_secs(2)).await;
         assert!(res.is_err());
