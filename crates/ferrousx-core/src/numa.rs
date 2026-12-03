@@ -71,10 +71,7 @@ impl HugePageArenaBuffer {
                 Some(sum) => sum & !(HUGE_PAGE_SIZE_2MB - 1),
                 None => {
                     let _ = libc::munmap(raw_ptr, over_alloc_len);
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        "Tràn số học địa chỉ khi căn chỉnh 2 MiB",
-                    ));
+                    return Err(io::Error::other("Tràn số học địa chỉ khi căn chỉnh 2 MiB"));
                 }
             };
             let byte_ptr = aligned_addr as *mut u8;
@@ -182,10 +179,10 @@ pub fn detect_cpu_numa_node(core_id: usize) -> usize {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if let Some(stripped) = name_str.strip_prefix("node") {
-                if let Ok(node_idx) = stripped.parse::<usize>() {
-                    return node_idx;
-                }
+            if let Some(stripped) = name_str.strip_prefix("node")
+                && let Ok(node_idx) = stripped.parse::<usize>()
+            {
+                return node_idx;
             }
         }
     }

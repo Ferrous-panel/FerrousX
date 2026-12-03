@@ -35,6 +35,12 @@ pub struct XdpPerCpuMetrics {
     pub quic_dcid_routed: AtomicU64,
 }
 
+impl Default for XdpPerCpuMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl XdpPerCpuMetrics {
     pub const fn new() -> Self {
         Self {
