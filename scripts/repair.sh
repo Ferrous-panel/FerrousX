@@ -24,7 +24,8 @@ log_err()   { echo -e "${RED}[ERROR]${NC} $1" >&2; }
 DRY_RUN=0
 CHECK_ONLY=0
 ROLLBACK_MODE=0
-AUTO_YES=0
+# --yes được giữ để tương thích CLI (script vốn chạy không tương tác); export cho các tiến trình con.
+export AUTO_YES=0
 
 for arg in "$@"; do
     case "$arg" in
