@@ -171,6 +171,8 @@ fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<Certified
             )
         })?;
 
+    // rustls >= 0.23.47 đánh dấu `ring::default_provider` deprecated (thiếu PQ KEM); FerrousX chủ động giữ backend ring.
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let signing_key = provider
         .key_provider
@@ -332,6 +334,7 @@ fn validate_configuration_for_cli(path: &Path) -> Result<(usize, String, String)
 
 fn main() -> Result<()> {
     // 1. Khởi tạo CryptoProvider ring mặc định cho rustls 0.23 ngay từ đầu (phục vụ cả --check-config)
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let opts = parse_startup_options();
