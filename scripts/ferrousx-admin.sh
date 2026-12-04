@@ -210,8 +210,16 @@ case "${1:-menu}" in
         echo -e "${YELLOW}✓ Đã dừng dịch vụ ferrousx.service${NC}"
         ;;
     pma-restart)
-        systemctl restart ferrous-pma.service
-        echo -e "${GREEN}✓ Đã khởi động lại dịch vụ ferrous-pma.service (127.0.0.1:888)${NC}"
+        restarted=0
+        for unit in ferrous-phpmyadmin.service ferrous-pgadmin.service ferrous-pma.service; do
+            if systemctl list-unit-files "$unit" --no-legend 2>/dev/null | grep -q "$unit"; then
+                systemctl restart "$unit" && restarted=1
+                echo -e "${GREEN}✓ Đã khởi động lại dịch vụ ${unit} (SQL & DB Gateway 127.0.0.1:888)${NC}"
+            fi
+        done
+        if [ "$restarted" -eq 0 ]; then
+            echo -e "${YELLOW}⚠ Không tìm thấy dịch vụ ferrous-phpmyadmin / ferrous-pgadmin / ferrous-pma${NC}"
+        fi
         ;;
     token)
         if [[ "${2:-}" == "--rotate" ]]; then

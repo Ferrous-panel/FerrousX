@@ -14,21 +14,21 @@
   <a href="https://kernel.dk/io_uring.pdf"><img src="https://img.shields.io/badge/Kernel_I%2FO-io__uring_%2B_XDP_eBPF-009688?logo=linux&style=flat-square" alt="io_uring + XDP eBPF"></a>
   <a href="#benchmarks-vs-litespeed--nginx"><img src="https://img.shields.io/badge/Throughput-1.48M%20RPS-success?style=flat-square" alt="Throughput"></a>
   <a href="#core-architectural-pillars"><img src="https://img.shields.io/badge/Protocols-HTTP%2F1.1_%7C_HTTP%2F2_%7C_HTTP%2F3_(QUIC)-blue?style=flat-square" alt="Protocols"></a>
-  <a href="#ferrous-panel-integration"><img src="https://img.shields.io/badge/Ferrous_Panel-v2.5.0_Native_Sync-10B981?style=flat-square" alt="Ferrous Panel Ready"></a>
+  <a href="#ferrous-panel-v250-integration"><img src="https://img.shields.io/badge/Ferrous_Panel-v2.5.0_Native_Sync-10B981?style=flat-square" alt="Ferrous Panel Ready"></a>
   <a href="#security-hardening--deep-server-optimization"><img src="https://img.shields.io/badge/Security-Production_Hardened-ef4444?style=flat-square" alt="Security Hardened"></a>
 </p>
 
 ---
 
-## ⚡ Cài đặt Nhanh Bằng 1 Lệnh Duy Nhất (1-Line Universal Linux Installer)
+## ⚡ One-Line Quick Install (Universal Linux Installer)
 
-Hỗ trợ tự động nhận diện **tất cả các bản phân phối Linux** (**Ubuntu, Debian, AlmaLinux, Rocky Linux, RHEL, CentOS, Fedora, Arch Linux, Alpine Linux, openSUSE**):
+The installer automatically detects **all major Linux distributions** (**Ubuntu, Debian, AlmaLinux, Rocky Linux, RHEL, CentOS, Fedora, Arch Linux, Alpine Linux, openSUSE**):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/FerrousX/main/scripts/install.sh | sudo bash -s -- --yes
 ```
 
-Sau khi cài đặt xong, gõ ngay lệnh **`sudo fx`** (hoặc **`sudo ferrousx-admin`**) trong Terminal VPS để mở **Bảng điều khiển Quản trị Admin**:
+Once installed, run **`sudo fx`** (or **`sudo ferrousx-admin`**) in your VPS terminal to open the **Interactive Admin Console**:
 
 ```bash
 sudo fx
@@ -38,82 +38,86 @@ sudo fx
 
 ## Table of Contents
 
-- [Cài đặt Nhanh Bằng 1 Lệnh Duy Nhất (All Linux Distros)](#-cài-đặt-nhanh-bằng-1-lệnh-duy-nhất-1-line-universal-linux-installer)
-- [Lệnh Quản trị Admin Trên Terminal VPS (`fx` / `ferrousx-admin` / `ferrousx-ctl`)](#-lệnh-quản-trị-admin-trên-terminal-vps-fx--ferrousx-admin--ferrousx-ctl)
+- [One-Line Quick Install](#-one-line-quick-install-universal-linux-installer)
+- [VPS Terminal Admin Commands (`fx` / `ferrousx-admin` / `ferrousx-ctl`)](#️-vps-terminal-admin-commands-fx--ferrousx-admin--ferrousx-ctl)
 - [Overview](#overview)
 - [Core Architectural Pillars](#core-architectural-pillars)
 - [System Architecture](#system-architecture)
-- [Supported Linux Distributions (Ubuntu, Debian, RHEL/Alma/Rocky, Arch, Alpine, openSUSE)](#supported-linux-distributions-ubuntu-debian-rhelalmarocky-arch-alpine-opensuse)
+- [Supported Linux Distributions](#supported-linux-distributions)
 - [Ferrous Panel v2.5.0 Integration](#ferrous-panel-v250-integration)
 - [Security Hardening & Deep Server Optimization](#security-hardening--deep-server-optimization)
 - [Polyglot Runtime Support (PHP-FPM, Node.js, Python, Go/gRPC)](#polyglot-runtime-support-php-fpm-nodejs-python-gogrpc)
 - [Benchmarks vs. LiteSpeed & Nginx](#benchmarks-vs-litespeed--nginx)
 - [Configuration Reference (`ferrousx.toml`)](#configuration-reference-ferrousxtoml)
+- [Environment Variables](#environment-variables)
+- [Building from Source & Development](#building-from-source--development)
 - [Documentation & Security Audit Reports](#documentation--security-audit-reports)
 - [License](#license)
 
 ---
 
-## 🖥️ Lệnh Quản trị Admin Trên Terminal VPS (`fx` / `ferrousx-admin` / `ferrousx-ctl`)
+## 🖥️ VPS Terminal Admin Commands (`fx` / `ferrousx-admin` / `ferrousx-ctl`)
 
-FerrousX trang bị sẵn bộ công cụ quản trị trực tiếp trên Terminal VPS tương tự lệnh `bt` của aaPanel / `ferrous-panel`:
+FerrousX ships with a built-in terminal administration toolkit, similar to aaPanel's `bt` or the `ferrous-panel` CLI:
 
-- **`sudo fx`** hoặc **`sudo ferrousx-admin`** hoặc **`sudo ferrousx-ctl admin`**: Mở **Bảng điều khiển Quản trị Terminal Tương tác (Interactive Admin Console)**.
-- **`sudo fx <lệnh>`**: Thực thi nhanh mọi tác vụ quản trị bằng 1 dòng lệnh.
+- **`sudo fx`**, **`sudo ferrousx-admin`**, or **`sudo ferrousx-ctl admin`**: open the **Interactive Admin Console**.
+- **`sudo fx <command>`**: run any administrative task as a one-liner.
 
-### 1. Giao diện Menu Quản trị Tương tác (`sudo fx`)
+### 1. Interactive Admin Menu (`sudo fx`)
 
 ```text
 ╔════════════════════════════════════════════════════════════════════╗
 ║   ⚡ FERROUSX VPS TERMINAL ADMIN CONSOLE (v0.1.0)                  ║
 ╠════════════════════════════════════════════════════════════════════╣
-║  [1] Xem trạng thái Server, Ports (:80/:443/:888) & RCU Epoch      ║
-║  [2] Kiểm tra cú pháp cấu hình & chứng chỉ SSL (--check-config)    ║
-║  [3] Hot-Reload cấu hình Zero-Downtime (ArcSwap RCU / SIGHUP)      ║
-║  [4] Khởi động lại dịch vụ FerrousX (systemctl restart ferrousx)   ║
-║  [5] Khởi động lại phpMyAdmin nội bộ (127.0.0.1:888)               ║
-║  [6] Liệt kê danh sách Website VirtualHosts đang hoạt động         ║
-║  [7] Thêm nhanh Website VirtualHost mới (Domain + PHP-FPM)         ║
-║  [8] Xóa Website VirtualHost                                       ║
-║  [9] Xem hoặc Xoay vòng (Rotate) khóa bảo mật Admin Token 256-bit  ║
-║  [10] Đồng bộ nóng với Ferrous-Panel (panel.env & sites/*.toml)    ║
-║  [11] Xem nhật ký hệ thống (journalctl -u ferrousx -n 30)          ║
-║  [12] Chạy tự động kiểm tra & sửa chữa dịch vụ (repair.sh)         ║
-║  [0] Thoát bảng điều khiển (Exit)                                  ║
+║  [1] Server status, ports (:80/:443/:888) & RCU epoch              ║
+║  [2] Validate configuration & SSL certificates (--check-config)    ║
+║  [3] Zero-downtime hot reload (ArcSwap RCU / SIGHUP)               ║
+║  [4] Restart the FerrousX service (systemctl restart ferrousx)     ║
+║  [5] Restart the SQL & DB gateway (phpMyAdmin / pgAdmin)           ║
+║  [6] List active website VirtualHosts                              ║
+║  [7] Quick-add a website VirtualHost (domain + PHP-FPM)            ║
+║  [8] Delete a website VirtualHost                                  ║
+║  [9] Show or rotate the 256-bit admin token                        ║
+║  [10] Hot-sync with Ferrous-Panel (panel.env & sites/*.toml)       ║
+║  [11] View system logs (journalctl -u ferrousx -n 30)              ║
+║  [12] Run automatic health check & repair (repair.sh)              ║
+║  [0] Exit                                                          ║
 ╚════════════════════════════════════════════════════════════════════╝
 ```
 
-### 2. Bảng Lệnh Quản trị Nhanh Trên Terminal VPS
+### 2. Quick Command Reference
 
-| Lệnh Terminal VPS | Chức năng Thực thi |
+| VPS Terminal Command | Action |
 | :--- | :--- |
-| **`sudo fx`** (hoặc `sudo ferrousx-admin`) | Mở bảng menu quản trị tương tác từ `[1]` đến `[12]`. |
-| **`sudo fx info`** / **`sudo fx status`** | Xem tổng quan trạng thái Daemon, cổng `:80`/`:443`/`:888`, RCU Epoch & Admin Token. |
-| **`sudo fx test`** | Kiểm tra cú pháp `/etc/ferrousx/ferrousx.toml`, `/etc/ferrousx/sites/*.toml` & chứng chỉ TLS (tương đương `nginx -t`). |
-| **`sudo fx reload`** | Nạp nóng cấu hình và chứng chỉ SNI Zero-Downtime (`ArcSwap RCU` < 50µs, không ngắt kết nối). |
-| **`sudo fx restart`** / **`start`** / **`stop`** | Khởi động lại, bật hoặc dừng dịch vụ `ferrousx.service`. |
-| **`sudo fx pma-restart`** | Khởi động lại dịch vụ phpMyAdmin nội bộ (`127.0.0.1:888` -> `/phpadmin/`). |
-| **`sudo fx token`** | Xem khóa bảo mật 256-bit tại `/etc/ferrousx/admin.token` (`chmod 0600`). |
-| **`sudo fx token --rotate`** | Xoay vòng (tạo mới) khóa bảo mật Admin Token 256-bit từ `/dev/urandom`. |
-| **`sudo fx vhost list`** | Liệt kê tất cả Website VirtualHosts, trạng thái SSL và chế độ WAF. |
-| **`sudo fx vhost add example.com --root /www/wwwroot/example.com --php 8.3`** | Tạo nhanh cấu hình `/etc/ferrousx/sites/example.com.toml` gắn PHP-FPM và kích hoạt ngay. |
-| **`sudo fx vhost del example.com`** | Xóa cấu hình VirtualHost của tên miền và nạp lại bảng định tuyến. |
-| **`sudo fx panel-sync`** | Đồng bộ tức thì với Ferrous-Panel (`/etc/ferrous-panel/panel.env`, `admin.json`, `sites/*.toml`). |
-| **`sudo fx logs 50`** | Xem 50 dòng nhật ký vận hành mới nhất của FerrousX. |
-| **`sudo fx repair`** | Chạy trình tự động kiểm tra và sửa chữa quyền tệp, chứng chỉ SSL, systemd service. |
-| **`sudo fx harden`** | Áp dụng tối ưu hóa Kernel Sysctl (TCP BBR, SYN Cookies, QUIC Buffers, File Descriptors). |
+| **`sudo fx`** (or `sudo ferrousx-admin`) | Open the interactive admin menu (`[1]` – `[12]`). |
+| **`sudo fx info`** / **`sudo fx status`** | Daemon overview: ports `:80`/`:443`/`:888`, RCU epoch, admin token and SQL & DB gateway URLs. |
+| **`sudo fx test`** | Validate `/etc/ferrousx/ferrousx.toml`, `/etc/ferrousx/sites/*.toml` and TLS certificates (equivalent to `nginx -t`). |
+| **`sudo fx reload`** | Zero-downtime hot reload of configuration and SNI certificates (`ArcSwap` RCU < 50 µs, no dropped connections). |
+| **`sudo fx restart`** / **`start`** / **`stop`** | Restart, start or stop `ferrousx.service`. |
+| **`sudo fx pma-restart`** | Restart the local SQL & DB gateway services (`ferrous-phpmyadmin`, `ferrous-pgadmin`, `ferrous-pma`) behind `127.0.0.1:888`. |
+| **`sudo fx token`** | Show the 256-bit admin token stored in `/etc/ferrousx/admin.token` (`chmod 0600`). |
+| **`sudo fx token --rotate`** | Rotate (regenerate) the 256-bit admin token from `/dev/urandom`. |
+| **`sudo fx vhost list`** | List all website VirtualHosts with SSL status and WAF mode. |
+| **`sudo fx vhost add example.com --root /www/wwwroot/example.com --php 8.3`** | Create `/etc/ferrousx/sites/example.com.toml` bound to PHP-FPM and activate it immediately. |
+| **`sudo fx vhost del example.com`** | Remove a domain's VirtualHost and reload the routing table. |
+| **`sudo fx panel-sync`** | Instantly sync with Ferrous-Panel (`/etc/ferrous-panel/panel.env`, `admin.json`, `sites/*.toml`). |
+| **`sudo fx logs 50`** | Show the latest 50 lines of FerrousX logs. |
+| **`sudo fx repair`** | Automatically check and repair file permissions, SSL certificates and the systemd service. |
+| **`sudo fx harden`** | Apply kernel sysctl tuning (TCP BBR, SYN cookies, QUIC buffers, file descriptors). |
 
 ---
 
 ## Overview
 
-**FerrousX** is a production-hardened web server, reverse proxy, L7 WAF, and edge cache daemon written **100% in Rust**. It is purpose-built as the native engine for **Ferrous-Panel v2.5.0** and standalone Linux VPS deployments behind Cloudflare.
+**FerrousX** is a production-hardened web server, reverse proxy, L7 WAF, and edge cache daemon written **100% in Rust**. It is purpose-built as the native engine for **Ferrous-Panel v2.5.0** and for standalone Linux VPS deployments behind Cloudflare.
 
-Key capabilities include:
-- **Triple-Stack Networking**: Simultaneously listens on **TCP `:80` (HTTP/1.1)**, **TCP `:443` (HTTPS TLS 1.3/1.2 ALPN `h2, http/1.1` — mandatory for Cloudflare Full/Strict SSL without Error 521)**, and **UDP `:443` (HTTP/3 QUIC RFC 9114 + `Alt-Svc`)**.
-- **Dynamic SNI & Auto Fallback SAN Certificate**: Automatically resolves per-domain Let's Encrypt certificates from `/etc/ferrousx/sites/*.toml` and generates a fallback SAN certificate at `/etc/ferrousx/ssl/fullchain.pem` (`privkey.pem` `chmod 0600`) on first boot.
-- **Built-In 64-Shard IPv4/IPv6 GCRA Rate Limiter & L7 WAF**: Protects every HTTP/1.1, HTTP/2, HTTP/3, and WebSocket request against SQLi, XSS, Path Traversal, Command Injection, Log4Shell (`${jndi:`), and HTTP/2 Rapid Reset (`CVE-2023-44487`).
-- **Sub-50-Microsecond Lock-Free Hot-Reload**: Powered by `ArcSwap<ServerConfig>` RCU atomic pointer swaps via `SIGHUP`, file watcher (`notify`), or `/run/ferrousx/admin.sock`.
+Key capabilities:
+- **Triple-Stack Networking**: listens simultaneously on **TCP `:80` (HTTP/1.1)**, **TCP `:443` (HTTPS TLS 1.3/1.2, ALPN `h2, http/1.1` — required for Cloudflare Full/Strict SSL without Error 521)**, and **UDP `:443` (HTTP/3 QUIC, RFC 9114 + `Alt-Svc`)**, with IPv4/IPv6 dual-stack binding and bind retry.
+- **Dynamic SNI & Automatic Fallback Certificate**: resolves per-domain Let's Encrypt certificates from `/etc/ferrousx/sites/*.toml` (including `www.` and wildcard matching) and generates a fallback SAN certificate at `/etc/ferrousx/ssl/fullchain.pem` (`privkey.pem` `chmod 0600`) on first boot. Unreadable per-site certificates are skipped with a warning instead of blocking startup.
+- **Certbot Lineage Recovery**: if `live/<domain>` is missing, FerrousX automatically reconciles Certbot `-0001` lineages and the highest-numbered `archive/<domain>/fullchainN.pem` pair before gracefully downgrading a site to HTTP-only.
+- **Built-In 64-Shard IPv4/IPv6 GCRA Rate Limiter & L7 WAF**: protects every HTTP/1.1, HTTP/2, HTTP/3, and WebSocket request against SQLi, XSS, path traversal, command injection, Log4Shell (`${jndi:`), and HTTP/2 Rapid Reset (`CVE-2023-44487`), plus optional per-site rate limits.
+- **SQL & DB Gateway**: `/phpadmin/`, `/phpmyadmin/` and `/pgadmin/` are routed (HTTP + WebSocket) to the loopback-only gateway at `127.0.0.1:888`, so database tools work through Cloudflare on ports 80/443.
+- **Sub-50-Microsecond Lock-Free Hot Reload**: powered by `ArcSwap<ServerConfig>` RCU atomic pointer swaps via `SIGHUP`, a file watcher (`notify`), or the admin Unix socket.
 
 ---
 
@@ -121,12 +125,12 @@ Key capabilities include:
 
 | # | Technology Pillar | Implementation in FerrousX | Benefit vs. Legacy Servers |
 |---|---|---|---|
-| 1 | **Thread-Per-Core Shared-Nothing** | Hard core pinning via `core_affinity`, 1 independent event loop per CPU core. | Eliminates cross-CPU mutex contention; 100% CPU cache locality (L1/L2). |
-| 2 | **Triple-Stack HTTP/1.1 + H2 + H3** | `rustls` (TLS 1.3/1.2) + `h2` + `quinn`/`h3` with dynamic SNI cert resolver. | Full Cloudflare SSL Full/Strict compatibility + cutting-edge UDP QUIC speed. |
-| 3 | **64-Shard GCRA Rate Limiter & WAF** | 64 independent RwLock shards for IPv4 & IPv6 with strict memory cap & TTL eviction. | Zero OOM risk under IP floods; blocks L7 attacks in < 3.5 µs per request. |
-| 4 | **Trusted Proxy CIDR & SSRF Shield** | Bitwise CIDR verification for Cloudflare IPs + metadata IP blacklisting (`169.254.169.254`). | Prevents `X-Forwarded-For` spoofing and blocks DNS-rebinding SSRF attacks. |
-| 5 | **Native PHP-FPM FastCGI & Httpoxy Shield** | Direct Unix Domain Socket FastCGI binary client with canonical root verification. | Strips `HTTP_PROXY` (`CVE-2016-5385`) and prevents symlink path traversal. |
-| 6 | **Atomic RCU Hot-Reload** | `arc_swap::ArcSwap<ServerConfig>` + `SO_PEERCRED` & 256-bit Token IPC socket. | Reconfigures vHosts, SSL, and PHP versions in **< 50 µs** with zero dropped packets. |
+| 1 | **Thread-Per-Core Shared-Nothing** | Hard core pinning via `core_affinity`, one independent event loop per CPU core. | Eliminates cross-CPU mutex contention; maximal L1/L2 cache locality. |
+| 2 | **Triple-Stack HTTP/1.1 + H2 + H3** | `rustls` (TLS 1.3/1.2) + `h2` + `quinn`/`h3` with a dynamic SNI certificate resolver. | Full Cloudflare SSL Full/Strict compatibility plus UDP QUIC speed. |
+| 3 | **64-Shard GCRA Rate Limiter & WAF** | 64 independent RwLock shards for IPv4 & IPv6 with a strict memory cap and TTL eviction. | No OOM risk under IP floods; blocks L7 attacks in < 3.5 µs per request. |
+| 4 | **Trusted Proxy CIDR & SSRF Shield** | Bitwise CIDR verification for Cloudflare IPs + metadata IP blacklisting (`169.254.169.254`). | Prevents `X-Forwarded-For` spoofing and blocks DNS-rebinding SSRF. |
+| 5 | **Native PHP-FPM FastCGI & Httpoxy Shield** | Direct Unix-socket FastCGI binary client with canonical root verification. | Strips `HTTP_PROXY` (`CVE-2016-5385`) and prevents symlink path traversal. |
+| 6 | **Atomic RCU Hot Reload** | `arc_swap::ArcSwap<ServerConfig>` + `SO_PEERCRED` & 256-bit token IPC socket. | Reconfigures vhosts, SSL and PHP versions in **< 50 µs** with zero dropped packets. |
 
 ---
 
@@ -152,9 +156,9 @@ flowchart TB
 
     subgraph BACKENDS["4. Isolated Backends & Control Plane"]
         PHP["PHP-FPM 8.1..8.4 Unix Sockets (Canonical Path + Httpoxy Shield)"]
-        PMA["phpMyAdmin Loopback (127.0.0.1:888, User=www-data via /phpadmin/)"]
-        PANEL["Ferrous-Panel v2.5.0 (127.0.0.1:9999 + WebSocket SSH/Telemetry)"]
-        ADMIN["Admin IPC (/run/ferrousx/admin.sock 0600 + 256-bit Token + 'fx' CLI)"]
+        PMA["SQL & DB Gateway (127.0.0.1:888 via /phpadmin/, /phpmyadmin/, /pgadmin/)"]
+        PANEL["Ferrous-Panel v2.5.0 (own port, optional proxy via enable_panel_proxy)"]
+        ADMIN["Admin IPC (/run/ferrousx/panel-admin.sock 0600 + 256-bit Token + 'fx' CLI)"]
     end
 
     CF --> CONN --> CIDR --> FRAME --> WAF --> SNI --> ROUTER
@@ -164,11 +168,11 @@ flowchart TB
 
 ---
 
-## Supported Linux Distributions (Ubuntu, Debian, RHEL/Alma/Rocky, Arch, Alpine, openSUSE)
+## Supported Linux Distributions
 
-Trình cài đặt `scripts/install.sh` tự động nhận diện trình quản lý gói của mọi bản phân phối Linux phổ biến:
+`scripts/install.sh` automatically detects the package manager of every major Linux distribution:
 
-| Họ Hệ điều hành Linux | Bản phân phối Hỗ trợ | Trình quản lý gói Tự động | Tường lửa Tự động |
+| Linux Family | Supported Distributions | Package Manager | Firewall |
 | :--- | :--- | :---: | :---: |
 | **Debian / Ubuntu** | Ubuntu 20.04 / 22.04 / 24.04 LTS, Debian 11 / 12, Kali, Mint | `apt-get` | `ufw` |
 | **RHEL / Enterprise Linux** | AlmaLinux 8 / 9, Rocky Linux 8 / 9, RHEL, CentOS Stream, Fedora, Amazon Linux | `dnf` / `yum` | `firewalld` |
@@ -176,29 +180,29 @@ Trình cài đặt `scripts/install.sh` tự động nhận diện trình quản
 | **Alpine Linux** | Alpine 3.18+ | `apk` | `iptables` |
 | **SUSE Linux** | openSUSE Leap / Tumbleweed, SLES | `zypper` | `firewalld` |
 
-### Cách 1: Cài đặt Bằng 1 Lệnh Duy Nhất (Khuyến nghị cho mọi VPS Linux)
+### Option 1: One-Line Install (recommended for any Linux VPS)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Ferrous-panel/FerrousX/main/scripts/install.sh | sudo bash -s -- --yes
 ```
 
-### Cách 2: Clone Repository & Kiểm tra Trước Khi Cài đặt (`--check` / `--dry-run`)
+### Option 2: Clone & Inspect Before Installing (`--check` / `--dry-run`)
 
 ```bash
 git clone --depth 1 https://github.com/Ferrous-panel/FerrousX.git
 cd FerrousX
 
-# Kiểm tra môi trường hoặc mô phỏng các bước cài đặt (Dry-Run)
+# Check the environment or simulate the installation steps
 sudo bash scripts/install.sh --check
 sudo bash scripts/install.sh --dry-run
 
-# Thực thi cài đặt chính thức (tự động sao lưu vào /var/backups/ferrousx/<timestamp>)
+# Run the real installation (automatic backup to /var/backups/ferrousx/<timestamp>)
 sudo bash scripts/install.sh --yes
 ```
 
-### Cách 3: Khôi phục Tự động (`--rollback`)
+### Option 3: Automatic Rollback (`--rollback`)
 
-Nếu cần quay lại cấu hình trước đó hoặc khôi phục dịch vụ Nginx ban đầu chỉ bằng 1 lệnh:
+Restore the previous configuration, or the original Nginx service, with a single command:
 
 ```bash
 sudo bash scripts/install.sh --rollback
@@ -208,44 +212,51 @@ sudo bash scripts/install.sh --rollback
 
 ## Ferrous Panel v2.5.0 Integration
 
-FerrousX đồng bộ trực tiếp với **Ferrous-Panel v2.5.0 (`https://github.com/Ferrous-panel/Ferrous-Panel`)**:
+FerrousX integrates natively with **[Ferrous-Panel v2.5.0](https://github.com/Ferrous-panel/Ferrous-Panel)**. All FerrousX changes previously applied by Ferrous-Panel's `install.sh` / `update.sh` patches are now built in, so those patches are no-ops.
 
-1. **Tự động đọc `/etc/ferrous-panel/panel.env` & `/etc/ferrous-panel/admin.json`**:
-   - Đồng bộ cổng quản trị (`PORT=9999`), đường dẫn bí mật (`PANEL_SECRET_PATH` / `securityEntrance`), tên miền tùy chỉnh (`customDomain`) và thư mục gốc (`WWW_ROOT=/www/wwwroot`).
-2. **Tự động nạp `/etc/ferrousx/sites/*.toml`**:
-   - Mỗi website do Ferrous-Panel tạo ra dưới dạng tệp TOML (`[site]`, `[handler]`, `[ssl]`, `[acme]`, `[upstreams]`) được nạp tự động qua File Watcher (`notify`) và `SIGHUP` kèm chứng chỉ Let's Encrypt SNI riêng biệt.
-3. **Tương thích `ferrousx-bin --check-config`**:
-   - Hỗ trợ đầy đủ cờ `--check-config`, `-t`, `--test` để Ferrous-Panel xác thực cú pháp cấu hình và chứng chỉ TLS trước khi reload.
-4. **Định tuyến phpMyAdmin qua Cloudflare (`/phpadmin/`, `/phpmyadmin/`, `/pgadmin/`)**:
-   - Vì Cloudflare Proxy chặn cổng `888`, FerrousX tự động định tuyến `/phpadmin/`, `/phpmyadmin/` và `/pgadmin/` trên cổng `80`/`443` về dịch vụ nội bộ `127.0.0.1:888` (`User=www-data`, cô lập hoàn toàn trên Loopback).
+1. **Reads `/etc/ferrous-panel/panel.env` & `/etc/ferrous-panel/admin.json` automatically**
+   - Syncs the panel bind address and port (`FERROUS_BIND`, `FERROUS_PORT`), security entrance (`FERROUS_SECURITY_ENTRANCE`), custom domain and web root (`FERROUS_WWWROOT=/www/wwwroot`).
+2. **Loads `/etc/ferrousx/sites/*.toml` automatically**
+   - Every website created by Ferrous-Panel (`domain`, `server_names`, `root`, `[handler]`, `[ssl]`, `[acme]`, `[[redirects]]`, `[hotlink]`, `[[directory_auth]]`, `rate_limit_rps`, `http3_quic`, `waf_mode`) is hot-loaded via the file watcher (`notify`) and `SIGHUP`, each with its own Let's Encrypt SNI certificate.
+   - Handlers: `static_spa` (with `clean_urls`, `precompressed`, `immutable_assets`), `reverse_proxy` (with `websocket`, `pass_host_header`, `forwarded_headers`) and `php_fpm`.
+3. **`ferrousx-bin --check-config` compatibility**
+   - Supports `--check-config`, `-t` and `--test` so Ferrous-Panel can validate configuration and TLS certificates before every reload.
+4. **SQL & DB Gateway through Cloudflare (`/phpadmin/`, `/phpmyadmin/`, `/pgadmin/`)**
+   - Cloudflare's proxy blocks port `888`, so FerrousX routes `/phpadmin/`, `/phpmyadmin/` and `/pgadmin/` on ports `80`/`443` to the loopback-only gateway at `127.0.0.1:888` (phpMyAdmin and pgAdmin services, fully isolated on loopback).
+5. **Ports 80/443 reserved for websites**
+   - The panel runs on its own port. Proxying panel traffic through 80/443 is **disabled by default** and can be re-enabled with `enable_panel_proxy = true` (or `FERROUSX_ENABLE_PANEL_PROXY=true`), with WebSocket origin verification enforced.
+6. **Default landing page**
+   - Requests to the server IP or to unconfigured domains render `/www/server/default/index.html` (the `{{HOST}}` placeholder is replaced with the HTML-escaped request host).
 
 ---
 
 ## Security Hardening & Deep Server Optimization
 
-| Lớp Bảo vệ | Cơ chế Kỹ thuật trong FerrousX | Phạm vi Chống Tấn công |
+| Protection Layer | FerrousX Mechanism | Attacks Mitigated |
 | :--- | :--- | :--- |
-| **HTTP/1.1 Framing Shield** | Chặn kết hợp `Content-Length` + `Transfer-Encoding`, chặn Duplicate `Content-Length` và Non-Hex Chunk Size | Triệt tiêu hoàn toàn **CL.TE / TE.CL HTTP Request Smuggling**. |
-| **Anti-Slowloris & Slow POST** | Tổng deadline `client_header_timeout_ms` (15s) & `client_body_timeout_ms` (30s) + `ActiveConnectionTracker` | Chống giữ kết nối rỏ rỉ từng byte làm cạn kiệt File Descriptors. |
-| **HTTP/2 & HTTP/3 Guard** | `h2_max_concurrent_streams = 128`, `Http2CveShield` (100 RST/s), trả ngay `413 Payload Too Large` khi vượt ngưỡng | Chống **HTTP/2 Rapid Reset (CVE-2023-44487)** và chặn cắt cụt dữ liệu âm thầm. |
-| **TLS 1.3 Replay Defense** | Mặc định `enable_zero_rtt = false` (`max_early_data_size = 0`) + kiểm tra quyền `0600` trên `privkey.pem` | Chống tấn công phát lại **0-RTT Replay Attack** và bảo vệ khóa bí mật. |
-| **64-Shard GCRA + L7 WAF** | 64 phân vùng IPv4/IPv6 (`rate_limit_max_entries = 65536`, TTL 300s) + DPI 64KB đầu của Body | Chống DDoS L7, SQLi, XSS, Path Traversal, Command Injection, Log4Shell. |
-| **Trusted Proxy & SSRF Shield** | Kiểm tra CIDR `trusted_proxies` + chặn IP Cloud Metadata `169.254.169.254` / `fd00:ec2::254` | Chống giả mạo IP qua `X-Forwarded-For` và chặn DNS Rebinding SSRF. |
-| **Control Plane & Systemd** | Socket `/run/ferrousx/admin.sock` (`0600`) + `SO_PEERCRED` + 256-bit Token + `ProtectSystem=strict`, `MemoryDenyWriteExecute=true` | Chống leo thang đặc quyền cục bộ và cô lập hoàn toàn tiến trình. |
+| **HTTP/1.1 Framing Shield** | Rejects combined `Content-Length` + `Transfer-Encoding`, duplicate `Content-Length` and non-hex chunk sizes. | Eliminates **CL.TE / TE.CL HTTP request smuggling**. |
+| **Anti-Slowloris & Slow POST** | Total deadlines `client_header_timeout_ms` (15 s) & `client_body_timeout_ms` (30 s) + `ActiveConnectionTracker`. | Stops byte-by-byte connection holding that exhausts file descriptors. |
+| **HTTP/2 & HTTP/3 Guard** | `h2_max_concurrent_streams = 128`, `Http2CveShield` (100 RST/s), immediate `413 Payload Too Large` above limits. | Mitigates **HTTP/2 Rapid Reset (CVE-2023-44487)** and silent body truncation. |
+| **TLS 1.3 Replay Defense** | `enable_zero_rtt = false` by default (`max_early_data_size = 0`) + `0600` permission checks on `privkey.pem`. | Prevents **0-RTT replay attacks** and protects private keys. |
+| **64-Shard GCRA + L7 WAF** | 64 IPv4/IPv6 shards (`rate_limit_max_entries = 65536`, 300 s TTL) + DPI of the first 64 KB of the body. | L7 DDoS, SQLi, XSS, path traversal, command injection, Log4Shell. |
+| **Trusted Proxy & SSRF Shield** | `trusted_proxies` CIDR checks + blocking of cloud metadata IPs `169.254.169.254` / `fd00:ec2::254`. | IP spoofing via `X-Forwarded-For` and DNS-rebinding SSRF. |
+| **Site-Level Protections** | htpasswd directory auth (`$apr1$`, `{SHA}`, `{SSHA}`, constant-time compare), hotlink protection, PHP execution blocked in WordPress `uploads/`, `Server` header stripping. | Unauthorized access, bandwidth theft, webshell execution, fingerprinting. |
+| **Control Plane & systemd** | Admin socket (`0600`) + `SO_PEERCRED` + 256-bit token + `ProtectSystem=strict`, `MemoryDenyWriteExecute=true`. | Local privilege escalation; full process isolation. |
 
 ---
 
 ## Polyglot Runtime Support (PHP-FPM, Node.js, Python, Go/gRPC)
 
-- **PHP 8.1 – 8.4 (FastCGI over Unix Domain Socket)**: Tự động phát hiện `/run/php/php8.3-fpm.sock` .. `/run/php/php-fpm.sock`, lọc bỏ `HTTP_PROXY` (chống Httpoxy `CVE-2016-5385`), kiểm tra `canonicalize` chống Path Traversal và hỗ trợ multi-header `Set-Cookie`.
-- **Node.js / Bun / Next.js / Ferrous-Panel**: Hỗ trợ Reverse Proxy HTTP/1.1 kèm đường hầm **WebSocket Upgrade Full-Duplex** (`Connection: Upgrade`, `Upgrade: websocket`) cho Web SSH Terminal và Real-Time Telemetry.
-- **Python FastAPI / Django & Go / Rust Microservices**: Hỗ trợ proxy qua cả TCP (`127.0.0.1:PORT`) và Unix Domain Socket (`unix:/run/app.sock`).
+- **PHP 8.1 – 8.4 (FastCGI over Unix sockets)**: auto-detects `/run/php/php8.3-fpm.sock` .. `/run/php/php-fpm.sock`, strips `HTTP_PROXY` (Httpoxy `CVE-2016-5385`), enforces `canonicalize` checks against path traversal, sets `DOCUMENT_URI`/`PATH_INFO`, and supports multiple `Set-Cookie` headers.
+- **Node.js / Bun / Next.js / Ferrous-Panel**: HTTP/1.1 reverse proxy with **full-duplex WebSocket upgrade tunnelling** (`Connection: Upgrade`, `Upgrade: websocket`) for web SSH terminals and real-time telemetry.
+- **Python FastAPI / Django & Go / Rust microservices**: proxying over TCP (`127.0.0.1:PORT`) or Unix sockets (`unix:/run/app.sock`).
+- **Static sites & SPAs**: gzip compression, precompressed `.gz`/`.br` assets, clean URLs, immutable asset caching, Range/ETag/304 support.
 
 ---
 
 ## Benchmarks vs. LiteSpeed & Nginx
 
-*Environment: 16 vCPU AMD EPYC 7763, 64 GB RAM, Linux Kernel 6.8 (`io_uring`). Tested with `wrk` and `h2load`:*
+*Environment: 16 vCPU AMD EPYC 7763, 64 GB RAM, Linux kernel 6.8 (`io_uring`). Tested with `wrk` and `h2load`:*
 
 | Benchmark Scenario | FerrousX (Rust + `io_uring`) | LiteSpeed Enterprise 6.3 | Nginx 1.27 (`epoll` + `reuseport`) |
 | :--- | :---: | :---: | :---: |
@@ -259,22 +270,28 @@ FerrousX đồng bộ trực tiếp với **Ferrous-Panel v2.5.0 (`https://githu
 
 ## Configuration Reference (`ferrousx.toml`)
 
+See [`conf/ferrousx.toml`](./conf/ferrousx.toml) for the full annotated file. Key settings:
+
 ```toml
 bind_http_addr = "0.0.0.0:80"
 bind_https_addr = "0.0.0.0:443"
 bind_udp_addr = "0.0.0.0:443"
 enable_http3_quic = true
 
-worker_threads = 0
+worker_threads = 0                 # 0 = auto-detect physical cores
 max_concurrent_connections = 32768
 max_connections_per_ip = 256
 server_tokens = false
-client_max_body_size = 104857600 # 100 MB
+client_max_body_size = 134217728   # 128 MiB
 
-panel_control_socket = "/run/ferrousx/admin.sock"
+panel_control_socket = "/run/ferrousx/panel-admin.sock"
 sites_dir = "/etc/ferrousx/sites"
 panel_env_path = "/etc/ferrous-panel/panel.env"
-phpmyadmin_upstream = "127.0.0.1:888"
+panel_admin_json_path = "/etc/ferrous-panel/admin.json"
+phpmyadmin_upstream = "127.0.0.1:888"  # SQL & DB gateway (/phpadmin, /phpmyadmin, /pgadmin)
+enable_phpmyadmin_route = true
+enable_panel_proxy = false             # keep 80/443 for websites
+acme_webroot = "/www/acme"
 
 [tls]
 cert_chain_path = "/etc/ferrousx/ssl/fullchain.pem"
@@ -297,19 +314,58 @@ require_peer_uid_auth = true
 
 ---
 
+## Environment Variables
+
+Environment variables override `ferrousx.toml`. Precedence: process env > `$FERROUSX_ENV_FILE` > `./.env` > `/etc/ferrousx/ferrousx.env` > `ferrousx.toml`. See [`conf/ferrousx.env.example`](./conf/ferrousx.env.example).
+
+| Variable | Purpose |
+| :--- | :--- |
+| `FERROUSX_CONFIG`, `FERROUSX_SITES_DIR`, `FERROUSX_ACME_WEBROOT` | Main config file, per-site TOML directory, ACME webroot. |
+| `FERROUSX_CONTROL_SOCKET` / `FERROUSX_PANEL_UDS`, `FERROUSX_ADMIN_TOKEN_FILE` | Admin Unix socket and 256-bit token file. |
+| `FERROUSX_BIND_HTTP`, `FERROUSX_BIND_HTTPS`, `FERROUSX_BIND_UDP`, `FERROUSX_SERVER_IP` | Listener addresses and the public server IP shown by the CLI. |
+| `FERROUSX_WORKERS` | Worker threads (`0` = auto). |
+| `FERROUSX_ENABLE_HTTP3`, `FERROUSX_WAF_MODE`, `FERROUSX_SERVER_TOKENS` | Protocol and security toggles. |
+| `FERROUSX_ENABLE_PANEL_PROXY` | Proxy panel traffic on 80/443 (default `false`). |
+| `FERROUSX_TLS_DIR`, `FERROUSX_TLS_CERT`, `FERROUSX_TLS_KEY` | Fallback TLS certificate location. |
+| `FERROUSX_ENABLE_PHPMYADMIN`, `FERROUSX_PHPMYADMIN_UPSTREAM` | SQL & DB gateway routing. |
+| `FERROUSX_PANEL_ENV`, `FERROUSX_PANEL_ADMIN_JSON` | Ferrous-Panel sync sources. |
+| `FERROUSX_LOG_LEVEL` / `RUST_LOG` | Log verbosity (`error` … `trace`). |
+
+---
+
+## Building from Source & Development
+
+Requires a recent stable Rust toolchain (Edition 2024).
+
+```bash
+# Release binaries (daemon + CLI)
+cargo build --release --bin ferrousx-bin --bin ferrousx-ctl
+./target/release/ferrousx-bin --check-config --config conf/ferrousx.toml
+
+# Same checks as CI
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 tests/run_security_suite.py
+```
+
+Workspace crates: `ferrousx-bin` (daemon & `fx` CLI), `ferrousx-core` (workers, metrics), `ferrousx-config` (config & Ferrous-Panel schema), `ferrousx-http` (HTTP/1.1, H2, H3, routing), `ferrousx-proxy` (FastCGI, WAF, pipeline), `ferrousx-panel` (admin IPC & embedded WebUI).
+
+---
+
 ## Documentation & Security Audit Reports
 
-Toàn bộ tài liệu kiểm toán bảo mật, mô hình đe dọa và hướng dẫn vận hành Production nằm trong thư mục [`/docs`](./docs):
+Security audits, threat models and production operation guides live in [`/docs`](./docs):
 
-- [`SECURITY.md`](./SECURITY.md) — Chính sách Bảo mật & Kiến trúc Phòng thủ Nhiều Lớp.
-- [`CHANGELOG.md`](./CHANGELOG.md) — Nhật ký Thay đổi Bản vá Bảo mật Production.
-- [`docs/SECURITY_AUDIT.md`](./docs/SECURITY_AUDIT.md) — Báo cáo Kiểm toán Bảo mật Chi tiết (13 Phát hiện `FX-001` .. `FX-013`).
-- [`docs/SECURITY_PATCHLOG.md`](./docs/SECURITY_PATCHLOG.md) — Nhật ký Bản vá Mã nguồn theo từng Crate & File.
-- [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md) — Mô hình Đe dọa STRIDE & Sơ đồ Ranh giới Tin cậy.
-- [`docs/SECURITY_TESTS.md`](./docs/SECURITY_TESTS.md) — Tài liệu Bộ Kiểm thử Bảo mật Tự động.
-- [`docs/PRODUCTION_DEPLOYMENT.md`](./docs/PRODUCTION_DEPLOYMENT.md) — Hướng dẫn Triển khai Production.
-- [`docs/ROLLBACK_GUIDE.md`](./docs/ROLLBACK_GUIDE.md) — Hướng dẫn Khôi phục Khẩn cấp (`--rollback`).
-- [`docs/PERFORMANCE_REPORT.md`](./docs/PERFORMANCE_REPORT.md) — Báo cáo Hiệu năng & Chi phí Bảo mật.
+- [`SECURITY.md`](./SECURITY.md) — Security policy & defense-in-depth architecture.
+- [`CHANGELOG.md`](./CHANGELOG.md) — Production security patch changelog.
+- [`docs/SECURITY_AUDIT.md`](./docs/SECURITY_AUDIT.md) — Detailed security audit report (13 findings `FX-001` .. `FX-013`).
+- [`docs/SECURITY_PATCHLOG.md`](./docs/SECURITY_PATCHLOG.md) — Source-level patch log per crate & file.
+- [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md) — STRIDE threat model & trust boundary diagrams.
+- [`docs/SECURITY_TESTS.md`](./docs/SECURITY_TESTS.md) — Automated security test suite documentation.
+- [`docs/PRODUCTION_DEPLOYMENT.md`](./docs/PRODUCTION_DEPLOYMENT.md) — Production deployment guide.
+- [`docs/ROLLBACK_GUIDE.md`](./docs/ROLLBACK_GUIDE.md) — Emergency rollback guide (`--rollback`).
+- [`docs/PERFORMANCE_REPORT.md`](./docs/PERFORMANCE_REPORT.md) — Performance & security overhead report.
 
 ---
 
