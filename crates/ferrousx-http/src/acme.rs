@@ -29,7 +29,9 @@ impl CachedCertificateEntry {
     #[inline]
     pub fn should_renew(&self) -> bool {
         let elapsed = self.issued_at.elapsed();
-        let renew_threshold = self.expires_in.saturating_sub(Duration::from_secs(30 * 86400));
+        let renew_threshold = self
+            .expires_in
+            .saturating_sub(Duration::from_secs(30 * 86400));
         elapsed >= renew_threshold
     }
 }
@@ -66,21 +68,21 @@ impl AcmeCertManager {
     #[inline]
     pub fn resolve_http01_challenge(&self, request_path: &str) -> Option<String> {
         const PREFIX: &str = "/.well-known/acme-challenge/";
-        if let Some(token) = request_path.strip_prefix(PREFIX) {
-            if let Ok(guard) = self.http01_tokens.read() {
-                return guard.get(token).cloned();
-            }
+        if let Some(token) = request_path.strip_prefix(PREFIX)
+            && let Ok(guard) = self.http01_tokens.read()
+        {
+            return guard.get(token).cloned();
         }
         None
     }
 
     /// Cập nhật gói phản hồi OCSP Stapling đã ký của CA để gửi kèm trong lúc bắt tay TLS 1.3
     pub fn update_ocsp_staple(&self, domain: &str, ocsp_der: Bytes) {
-        if let Ok(mut guard) = self.cert_store.write() {
-            if let Some(entry) = guard.get_mut(domain) {
-                entry.ocsp_staple_der = Some(ocsp_der);
-                info!(domain = %domain, "Đã làm mới OCSP Staple trong RAM cho tên miền");
-            }
+        if let Ok(mut guard) = self.cert_store.write()
+            && let Some(entry) = guard.get_mut(domain)
+        {
+            entry.ocsp_staple_der = Some(ocsp_der);
+            info!(domain = %domain, "Đã làm mới OCSP Staple trong RAM cho tên miền");
         }
     }
 

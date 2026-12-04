@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
-use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
+use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -113,7 +113,7 @@ fn default_max_request_line_bytes() -> usize {
 }
 
 fn default_client_max_body_size() -> usize {
-    100 * 1024 * 1024
+    128 * 1024 * 1024
 }
 
 fn default_max_upstream_response_bytes() -> usize {
@@ -201,16 +201,12 @@ fn default_trusted_proxies() -> Vec<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum WafMode {
     Off,
     Monitor,
+    #[default]
     Block,
-}
-
-impl Default for WafMode {
-    fn default() -> Self {
-        Self::Block
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,71 +306,70 @@ impl PanelAdminConfig {
         };
 
         // 1. Đọc /etc/ferrous-panel/admin.json nếu tồn tại
-        if json_path.exists() {
-            if let Ok(raw) = fs::read_to_string(json_path) {
-                if let Ok(parsed) = serde_json::from_str::<PanelAdminConfig>(&raw) {
-                    if !parsed.custom_domain.trim().is_empty() {
-                        cfg.custom_domain = parsed.custom_domain.trim().to_string();
-                    }
-                    if parsed.panel_port != 0 {
-                        cfg.panel_port = parsed.panel_port;
-                    }
-                    if !parsed.security_entrance.trim().is_empty() {
-                        cfg.security_entrance = parsed.security_entrance.trim().to_string();
-                    }
-                    if !parsed.panel_host.trim().is_empty() {
-                        cfg.panel_host = parsed.panel_host.trim().to_string();
-                    }
-                }
+        if json_path.exists()
+            && let Ok(raw) = fs::read_to_string(json_path)
+            && let Ok(parsed) = serde_json::from_str::<PanelAdminConfig>(&raw)
+        {
+            if !parsed.custom_domain.trim().is_empty() {
+                cfg.custom_domain = parsed.custom_domain.trim().to_string();
+            }
+            if parsed.panel_port != 0 {
+                cfg.panel_port = parsed.panel_port;
+            }
+            if !parsed.security_entrance.trim().is_empty() {
+                cfg.security_entrance = parsed.security_entrance.trim().to_string();
+            }
+            if !parsed.panel_host.trim().is_empty() {
+                cfg.panel_host = parsed.panel_host.trim().to_string();
             }
         }
 
         // 2. Đọc /etc/ferrous-panel/panel.env (Ferrous-Panel v2.5.0 Actix-Web Control Plane)
-        if env_path.exists() {
-            if let Ok(raw) = fs::read_to_string(env_path) {
-                for line in raw.lines() {
-                    let trimmed = line.split('#').next().unwrap_or("").trim();
-                    if trimmed.is_empty() {
-                        continue;
+        if env_path.exists()
+            && let Ok(raw) = fs::read_to_string(env_path)
+        {
+            for line in raw.lines() {
+                let trimmed = line.split('#').next().unwrap_or("").trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = trimmed.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                match key {
+                    "FERROUS_BIND" if !val.is_empty() => {
+                        cfg.panel_host = if val == "0.0.0.0" {
+                            "127.0.0.1".to_string()
+                        } else {
+                            val.to_string()
+                        };
                     }
-                    let Some((k, v)) = trimmed.split_once('=') else {
-                        continue;
-                    };
-                    let key = k.trim();
-                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-                    match key {
-                        "FERROUS_BIND" if !val.is_empty() => {
-                            cfg.panel_host = if val == "0.0.0.0" {
-                                "127.0.0.1".to_string()
-                            } else {
-                                val.to_string()
-                            };
+                    "FERROUS_PORT" => {
+                        if let Ok(port) = val.parse::<u16>()
+                            && port != 0
+                        {
+                            cfg.panel_port = port;
                         }
-                        "FERROUS_PORT" => {
-                            if let Ok(port) = val.parse::<u16>() {
-                                if port != 0 {
-                                    cfg.panel_port = port;
-                                }
-                            }
-                        }
-                        "FERROUS_SECURITY_ENTRANCE" if !val.is_empty() => {
-                            cfg.security_entrance = if val.starts_with('/') {
-                                val.to_string()
-                            } else {
-                                format!("/{val}")
-                            };
-                        }
-                        "FERROUS_CUSTOM_DOMAIN" | "CUSTOM_DOMAIN" if !val.is_empty() => {
-                            cfg.custom_domain = val.to_string();
-                        }
-                        "FERROUS_DATA_DIR" if !val.is_empty() => {
-                            cfg.data_dir = val.to_string();
-                        }
-                        "FERROUS_WWWROOT" if !val.is_empty() => {
-                            cfg.wwwroot = val.to_string();
-                        }
-                        _ => {}
                     }
+                    "FERROUS_SECURITY_ENTRANCE" if !val.is_empty() => {
+                        cfg.security_entrance = if val.starts_with('/') {
+                            val.to_string()
+                        } else {
+                            format!("/{val}")
+                        };
+                    }
+                    "FERROUS_CUSTOM_DOMAIN" | "CUSTOM_DOMAIN" if !val.is_empty() => {
+                        cfg.custom_domain = val.to_string();
+                    }
+                    "FERROUS_DATA_DIR" if !val.is_empty() => {
+                        cfg.data_dir = val.to_string();
+                    }
+                    "FERROUS_WWWROOT" if !val.is_empty() => {
+                        cfg.wwwroot = val.to_string();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -412,12 +407,57 @@ pub struct SiteConfigToml {
     pub server_names: Vec<String>,
     pub root: PathBuf,
     #[serde(default)]
+    pub rate_limit_rps: u32,
+    #[serde(default)]
+    pub http3_quic: Option<bool>,
+    #[serde(default)]
     pub acme: AcmeSectionToml,
     #[serde(default)]
     pub ssl: SslSectionToml,
     pub handler: HandlerSectionToml,
     #[serde(default)]
     pub waf_mode: Option<WafMode>,
+    #[serde(default)]
+    pub redirects: Vec<RedirectRuleConfig>,
+    #[serde(default)]
+    pub hotlink: Option<HotlinkConfig>,
+    #[serde(default)]
+    pub directory_auth: Vec<DirectoryAuthConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectRuleConfig {
+    pub source_path: String,
+    pub target_url: String,
+    #[serde(default = "default_redirect_status")]
+    pub status_code: u16,
+    #[serde(default = "default_true")]
+    pub keep_query: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotlinkConfig {
+    pub enabled: bool,
+    pub protected_extensions: Vec<String>,
+    pub allowed_domains: Vec<String>,
+    pub block_empty_referer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryAuthConfig {
+    pub path: String,
+    #[serde(default = "default_auth_realm")]
+    pub label: String,
+    pub htpasswd_file: PathBuf,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_auth_realm() -> String {
+    "Restricted Area".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,6 +495,12 @@ pub enum HandlerSectionToml {
         index_file: String,
         #[serde(default)]
         spa_fallback: bool,
+        #[serde(default = "default_true")]
+        clean_urls: bool,
+        #[serde(default = "default_true")]
+        precompressed: bool,
+        #[serde(default = "default_true")]
+        immutable_assets: bool,
     },
     ReverseProxy {
         upstream: String,
@@ -462,6 +508,8 @@ pub enum HandlerSectionToml {
         pass_host_header: bool,
         #[serde(default = "default_true")]
         forwarded_headers: bool,
+        #[serde(default = "default_true")]
+        websocket: bool,
     },
     PhpFpm {
         #[serde(default)]
@@ -496,7 +544,7 @@ const fn default_redirect_status() -> u16 {
 pub struct ServerConfig {
     #[serde(default = "default_version_epoch")]
     pub version_epoch: u64,
-    #[serde(default)]
+    #[serde(default, alias = "workers")]
     pub worker_threads: usize, // 0 = Tự động phát hiện số lõi vật lý (Thread-Per-Core)
     #[serde(default = "default_bind_http_addr", alias = "bind_http")]
     pub bind_http_addr: String, // VD: "0.0.0.0:80" (HTTP/1.1 & H2C)
@@ -516,7 +564,11 @@ pub struct ServerConfig {
     pub acme_challenge_prefix: String, // "/.well-known/acme-challenge/"
     #[serde(default)]
     pub server_tokens: bool,
-    #[serde(default = "default_panel_control_socket")]
+    #[serde(
+        default = "default_panel_control_socket",
+        alias = "control_socket",
+        alias = "panel_uds"
+    )]
     pub panel_control_socket: PathBuf,
     #[serde(default = "default_panel_env_path")]
     pub panel_env_path: PathBuf,
@@ -526,10 +578,25 @@ pub struct ServerConfig {
     pub vhost_conf_dir: PathBuf,
     #[serde(default = "default_phpmyadmin_upstream")]
     pub phpmyadmin_upstream: String,
-    #[serde(default)]
-    pub enable_phpmyadmin_route: bool, // Mặc định false hoặc yêu cầu kiểm soát rõ ràng
+    #[serde(default = "default_true")]
+    pub enable_phpmyadmin_route: bool,
     #[serde(default)]
     pub enable_dynamic_wwwroot_host: bool, // Tự dò /www/wwwroot/<host> (mặc định TẮT vì lý do bảo mật P0-1)
+    #[serde(default)]
+    pub enable_panel_proxy: bool, // Mặc định TẮT để giữ cổng 80/443 dành riêng cho Website (Panel chạy độc lập trên :8443)
+    // Tương thích phẳng (flat keys) với cấu hình master do Ferrous-Panel sinh ra:
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_read_group_gid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_peer_uid_auth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_failed_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brute_force_lockout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf_mode: Option<WafMode>,
     #[serde(default = "default_uring_entries", alias = "io_uring_sq_entries")]
     pub uring_entries: u32,
     #[serde(default)]
@@ -667,6 +734,8 @@ pub struct VirtualHost {
     #[serde(default)]
     pub php_fpm_socket: Option<String>,
     // --- Các trường mở rộng đồng bộ 100% với Ferrous-Panel `sites/*.toml` ---
+    #[serde(default)]
+    pub rate_limit_rps: u32,
     #[serde(default = "default_acme_challenge_prefix")]
     pub acme_prefix: String,
     #[serde(default = "default_acme_webroot")]
@@ -686,6 +755,14 @@ pub struct VirtualHost {
     #[serde(default)]
     pub spa_fallback: bool,
     #[serde(default = "default_true")]
+    pub clean_urls: bool,
+    #[serde(default = "default_true")]
+    pub precompressed: bool,
+    #[serde(default = "default_true")]
+    pub immutable_assets: bool,
+    #[serde(default = "default_true")]
+    pub websocket_enabled: bool,
+    #[serde(default = "default_true")]
     pub pass_host_header: bool,
     #[serde(default = "default_true")]
     pub forwarded_headers: bool,
@@ -697,6 +774,12 @@ pub struct VirtualHost {
     pub enable_etag: bool,
     #[serde(default)]
     pub cache_control: Option<String>,
+    #[serde(default)]
+    pub redirects: Vec<RedirectRuleConfig>,
+    #[serde(default)]
+    pub hotlink: Option<HotlinkConfig>,
+    #[serde(default)]
+    pub directory_auth: Vec<DirectoryAuthConfig>,
 }
 
 fn default_true() -> bool {
@@ -708,13 +791,14 @@ impl VirtualHost {
         Self {
             server_name: "_".into(),
             aliases: vec![],
-            root_dir: Some(PathBuf::from("/var/www/html")),
+            root_dir: None,
             enable_http3_alt_svc: true,
             try_files: default_try_files(),
             index_files: default_index_files(),
             compression: CompressionConfig::default(),
             routes: vec![],
             php_fpm_socket: None,
+            rate_limit_rps: 0,
             acme_prefix: default_acme_challenge_prefix(),
             acme_webroot: default_acme_webroot(),
             acme_serve_before_redirect: true,
@@ -724,12 +808,19 @@ impl VirtualHost {
             ssl_cert_path: None,
             ssl_key_path: None,
             spa_fallback: false,
+            clean_urls: false,
+            precompressed: true,
+            immutable_assets: true,
+            websocket_enabled: true,
             pass_host_header: true,
             forwarded_headers: true,
             waf_enabled: true,
             waf_mode: None,
             enable_etag: true,
             cache_control: None,
+            redirects: vec![],
+            hotlink: None,
+            directory_auth: vec![],
         }
     }
 }
@@ -739,6 +830,7 @@ impl VirtualHost {
 pub struct CompressionConfig {
     pub enable_zstd: bool,
     pub enable_brotli: bool,
+    pub enable_gzip: bool,
     pub min_length_bytes: usize,
 }
 
@@ -747,6 +839,7 @@ impl Default for CompressionConfig {
         Self {
             enable_zstd: true,
             enable_brotli: true,
+            enable_gzip: true,
             min_length_bytes: 1024,
         }
     }
@@ -870,23 +963,46 @@ impl ServerConfig {
             if let Some((net_str, mask_str)) = trimmed.split_once('/') {
                 if let (Ok(net_ip), Ok(prefix_len)) =
                     (net_str.parse::<IpAddr>(), mask_str.parse::<u8>())
+                    && ip_in_cidr(peer_ip, net_ip, prefix_len)
                 {
-                    if ip_in_cidr(peer_ip, net_ip, prefix_len) {
-                        return true;
-                    }
-                }
-            } else if let Ok(exact_ip) = trimmed.parse::<IpAddr>() {
-                if peer_ip == exact_ip {
                     return true;
                 }
+            } else if let Ok(exact_ip) = trimmed.parse::<IpAddr>()
+                && peer_ip == exact_ip
+            {
+                return true;
             }
         }
         false
     }
 
+    /// Đồng bộ các khóa phẳng ở cấp root (`admin_token_file`, `waf_mode`, ...) sang cấu trúc con tương ứng.
+    pub fn apply_flat_compat_overrides(&mut self) {
+        if let Some(ref p) = self.admin_token_file {
+            self.admin_security.token_file_path = p.clone();
+        }
+        if let Some(gid) = self.allow_read_group_gid {
+            self.admin_security.allow_read_group_gid = Some(gid);
+        }
+        if let Some(req_uid) = self.require_peer_uid_auth {
+            self.admin_security.require_peer_uid_auth = req_uid;
+        }
+        if let Some(max_att) = self.max_failed_attempts {
+            self.admin_security.max_failed_attempts = max_att.max(3);
+        }
+        if let Some(lockout) = self.brute_force_lockout_secs {
+            self.admin_security.brute_force_lockout_secs = lockout.max(30);
+        }
+        if let Some(mode) = self.waf_mode {
+            self.waf.mode = mode;
+            self.waf.enabled = mode != WafMode::Off;
+        }
+    }
+
     /// Áp dụng tự động các biến môi trường (Process ENV ưu tiên cao nhất, sau đó tới
     /// `$FERROUSX_ENV_FILE`, `./.env`, và `/etc/ferrousx/ferrousx.env`) đè lên cấu hình TOML.
     pub fn apply_env_overrides(&mut self) {
+        self.apply_flat_compat_overrides();
         let file_env = load_default_env_map();
         self.apply_env_overrides_from(|key| resolve_env_var(key, &file_env));
     }
@@ -915,12 +1031,19 @@ impl ServerConfig {
             self.enable_phpmyadmin_route = b;
         }
         if let Some(v) = lookup("FERROUSX_PHPMYADMIN_UPSTREAM") {
-            self.phpmyadmin_upstream = v;
+            self.phpmyadmin_upstream = v
+                .trim()
+                .strip_prefix("http://")
+                .unwrap_or(v.trim())
+                .trim_end_matches('/')
+                .to_string();
         }
-        if let Some(b) =
-            lookup("FERROUSX_ENABLE_DYNAMIC_WWWROOT").and_then(|s| parse_env_bool(&s))
+        if let Some(b) = lookup("FERROUSX_ENABLE_DYNAMIC_WWWROOT").and_then(|s| parse_env_bool(&s))
         {
             self.enable_dynamic_wwwroot_host = b;
+        }
+        if let Some(b) = lookup("FERROUSX_ENABLE_PANEL_PROXY").and_then(|s| parse_env_bool(&s)) {
+            self.enable_panel_proxy = b;
         }
         if let Some(b) = lookup("FERROUSX_SERVER_TOKENS").and_then(|s| parse_env_bool(&s)) {
             self.server_tokens = b;
@@ -942,7 +1065,8 @@ impl ServerConfig {
                 _ => {}
             }
         }
-        if let Some(v) = lookup("FERROUSX_CONTROL_SOCKET") {
+        if let Some(v) = lookup("FERROUSX_CONTROL_SOCKET").or_else(|| lookup("FERROUSX_PANEL_UDS"))
+        {
             self.panel_control_socket = PathBuf::from(v);
         }
         if let Some(v) = lookup("FERROUSX_ADMIN_TOKEN_FILE") {
@@ -965,6 +1089,15 @@ impl ServerConfig {
         }
         if let Some(v) = lookup("FERROUSX_PANEL_ADMIN_JSON") {
             self.panel_admin_json_path = PathBuf::from(v);
+        }
+        if let Some(dir) = lookup("FERROUSX_TLS_DIR") {
+            let base = PathBuf::from(dir);
+            if lookup("FERROUSX_TLS_CERT").is_none() {
+                self.tls.cert_chain_path = base.join("fullchain.pem");
+            }
+            if lookup("FERROUSX_TLS_KEY").is_none() {
+                self.tls.private_key_path = base.join("privkey.pem");
+            }
         }
         if let Some(v) = lookup("FERROUSX_TLS_CERT") {
             self.tls.cert_chain_path = PathBuf::from(v);
@@ -990,11 +1123,7 @@ pub fn parse_env_content(raw: &str) -> HashMap<String, String> {
             continue;
         };
         let key = k.trim();
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             continue;
         }
         let val_raw = v.trim();
@@ -1341,6 +1470,13 @@ impl ConfigManager {
             phpmyadmin_upstream: default_phpmyadmin_upstream(),
             enable_phpmyadmin_route: true,
             enable_dynamic_wwwroot_host: false,
+            enable_panel_proxy: false,
+            admin_token_file: None,
+            allow_read_group_gid: None,
+            require_peer_uid_auth: None,
+            max_failed_attempts: None,
+            brute_force_lockout_secs: None,
+            waf_mode: None,
             uring_entries: default_uring_entries(),
             sqpoll_idle_ms: Some(2000),
             max_connections_per_worker: default_max_concurrent_connections(),
@@ -1528,7 +1664,9 @@ impl ConfigManager {
         }
 
         if cfg.tls.enable_zero_rtt {
-            warn!("CẢNH BÁO BẢO MẬT: tls.enable_zero_rtt đang bật. FerrousX sẽ chặn các phương thức non-idempotent (POST/PUT/DELETE/PATCH) trên 0-RTT early data để chống Replay Attack.");
+            warn!(
+                "CẢNH BÁO BẢO MẬT: tls.enable_zero_rtt đang bật. FerrousX sẽ chặn các phương thức non-idempotent (POST/PUT/DELETE/PATCH) trên 0-RTT early data để chống Replay Attack."
+            );
         }
 
         cfg.sites_dir = validate_absolute_clean_path(&cfg.sites_dir, "sites_dir")?;
@@ -1720,8 +1858,35 @@ impl ConfigManager {
             })?;
             let clean_cert = validate_absolute_clean_path(cert_p, "ssl.cert_path")?;
             let clean_key = validate_absolute_clean_path(key_p, "ssl.key_path")?;
-            validate_pem_cert_and_key_files(&clean_cert, &clean_key)?;
-            (Some(clean_cert), Some(clean_key))
+            let resolved_cert =
+                fs::canonicalize(&clean_cert).unwrap_or_else(|_| clean_cert.clone());
+            let resolved_key = fs::canonicalize(&clean_key).unwrap_or_else(|_| clean_key.clone());
+            if resolved_cert.is_file() && resolved_key.is_file() {
+                validate_pem_cert_and_key_files(&resolved_cert, &resolved_key)?;
+                (Some(resolved_cert), Some(resolved_key))
+            } else if let Some((fb_cert, fb_key)) =
+                resolve_letsencrypt_lineage_fallback(&clean_cert, &primary_domain)
+            {
+                validate_pem_cert_and_key_files(&fb_cert, &fb_key)?;
+                info!(
+                    site = %primary_domain,
+                    cert = %fb_cert.display(),
+                    "Reconciled Certbot lineage certificate for site"
+                );
+                (Some(fb_cert), Some(fb_key))
+            } else {
+                warn!(
+                    site = %source_file.display(),
+                    cert = %clean_cert.display(),
+                    "SSL certificate missing on disk — downgrading site to HTTP-only"
+                );
+                eprintln!(
+                    "[WARNING] SSL certificate missing for {}: {} — downgrading site to HTTP-only",
+                    source_file.display(),
+                    clean_cert.display()
+                );
+                (None, None)
+            }
         } else {
             (None, None)
         };
@@ -1730,6 +1895,10 @@ impl ConfigManager {
         let mut php_fpm_socket = None;
         let mut index_files = default_index_files();
         let mut spa_fallback = false;
+        let mut clean_urls = false;
+        let mut precompressed = true;
+        let mut immutable_assets = true;
+        let mut websocket_enabled = true;
         let mut pass_host_header = true;
         let mut forwarded_headers = true;
         let mut redirect_status_code = None;
@@ -1738,19 +1907,27 @@ impl ConfigManager {
             HandlerSectionToml::StaticSpa {
                 index_file,
                 spa_fallback: fallback,
+                clean_urls: c_urls,
+                precompressed: precomp,
+                immutable_assets: immut,
             } => {
                 let idx = validate_safe_filename(&index_file)?;
                 index_files = vec![idx];
                 spa_fallback = fallback;
+                clean_urls = c_urls;
+                precompressed = precomp;
+                immutable_assets = immut;
             }
             HandlerSectionToml::ReverseProxy {
                 upstream,
                 pass_host_header: pass_host,
                 forwarded_headers: fwd_hdrs,
+                websocket,
             } => {
                 let connect_addr = validate_upstream_origin(&upstream)?;
                 pass_host_header = pass_host;
                 forwarded_headers = fwd_hdrs;
+                websocket_enabled = websocket;
                 routes.push(RouteRule {
                     path_prefix: "/".to_string(),
                     target_upstream: Some(connect_addr),
@@ -1781,31 +1958,131 @@ impl ConfigManager {
             }
         }
 
+        let mut validated_redirects = Vec::new();
+        for rule in raw.redirects {
+            if !rule.enabled {
+                continue;
+            }
+            let src = rule.source_path.trim().to_string();
+            if !src.starts_with('/') || src.contains(['\r', '\n', '\0']) {
+                return Err(ConfigError::Validation(format!(
+                    "redirect source_path must start with '/' and contain no CR/LF in {}",
+                    source_file.display()
+                )));
+            }
+            let dst = rule.target_url.trim().to_string();
+            if dst.is_empty() || dst.contains(['\r', '\n', '\0']) {
+                return Err(ConfigError::Validation(format!(
+                    "redirect target_url must be non-empty and contain no CR/LF in {}",
+                    source_file.display()
+                )));
+            }
+            if !matches!(rule.status_code, 301 | 302 | 307 | 308) {
+                return Err(ConfigError::Validation(format!(
+                    "redirect status_code must be 301, 302, 307, or 308 in {}",
+                    source_file.display()
+                )));
+            }
+            validated_redirects.push(RedirectRuleConfig {
+                source_path: src,
+                target_url: dst,
+                status_code: rule.status_code,
+                keep_query: rule.keep_query,
+                enabled: true,
+            });
+        }
+
+        let validated_hotlink = raw.hotlink.and_then(|hl| {
+            if !hl.enabled {
+                return None;
+            }
+            let exts: Vec<String> = hl
+                .protected_extensions
+                .into_iter()
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .collect();
+            let allowed: Vec<String> = hl
+                .allowed_domains
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Some(HotlinkConfig {
+                enabled: true,
+                protected_extensions: exts,
+                allowed_domains: allowed,
+                block_empty_referer: hl.block_empty_referer,
+            })
+        });
+
+        let mut validated_dir_auth = Vec::new();
+        for auth in raw.directory_auth {
+            if !auth.enabled {
+                continue;
+            }
+            let p = auth.path.trim().to_string();
+            if !p.starts_with('/') || p.contains(['\r', '\n', '\0']) {
+                return Err(ConfigError::Validation(format!(
+                    "directory_auth path must start with '/' and contain no CR/LF in {}",
+                    source_file.display()
+                )));
+            }
+            let clean_htpasswd =
+                validate_absolute_clean_path(&auth.htpasswd_file, "directory_auth.htpasswd_file")?;
+            let label = if auth.label.trim().is_empty() {
+                default_auth_realm()
+            } else {
+                auth.label.trim().replace('"', "'")
+            };
+            validated_dir_auth.push(DirectoryAuthConfig {
+                path: p,
+                label,
+                htpasswd_file: clean_htpasswd,
+                enabled: true,
+            });
+        }
+
+        let ssl_ready = ssl_cert_path.is_some() && ssl_key_path.is_some();
+        let enable_http3_alt_svc = raw.http3_quic.unwrap_or(master.enable_http3_quic);
+
         Ok(VirtualHost {
             server_name: primary_domain,
             aliases,
             root_dir: Some(root_dir),
-            enable_http3_alt_svc: true,
+            enable_http3_alt_svc,
             try_files: default_try_files(),
             index_files,
             compression: CompressionConfig::default(),
             routes,
             php_fpm_socket,
+            rate_limit_rps: raw.rate_limit_rps,
             acme_prefix,
             acme_webroot,
             acme_serve_before_redirect: raw.acme.serve_before_redirect,
-            ssl_enabled: raw.ssl.enabled,
-            redirect_https: raw.ssl.redirect_https,
-            redirect_status_code,
+            ssl_enabled: raw.ssl.enabled && ssl_ready,
+            redirect_https: raw.ssl.redirect_https && ssl_ready,
+            redirect_status_code: if raw.ssl.enabled && !ssl_ready {
+                None
+            } else {
+                redirect_status_code
+            },
             ssl_cert_path,
             ssl_key_path,
             spa_fallback,
+            clean_urls,
+            precompressed,
+            immutable_assets,
+            websocket_enabled,
             pass_host_header,
             forwarded_headers,
             waf_enabled: !matches!(raw.waf_mode, Some(WafMode::Off)),
             waf_mode: raw.waf_mode,
             enable_etag: true,
             cache_control: None,
+            redirects: validated_redirects,
+            hotlink: validated_hotlink,
+            directory_auth: validated_dir_auth,
         })
     }
 
@@ -1837,13 +2114,13 @@ impl ConfigManager {
                 #[serde(default)]
                 vhosts: Vec<VirtualHost>,
             }
-            if let Ok(wrapper) = toml::from_str::<VhostFileWrapper>(&content) {
-                if !wrapper.vhosts.is_empty() {
-                    for vh in wrapper.vhosts {
-                        Self::upsert_vhost_vec(&mut cfg.vhosts, vh);
-                    }
-                    continue;
+            if let Ok(wrapper) = toml::from_str::<VhostFileWrapper>(&content)
+                && !wrapper.vhosts.is_empty()
+            {
+                for vh in wrapper.vhosts {
+                    Self::upsert_vhost_vec(&mut cfg.vhosts, vh);
                 }
+                continue;
             }
             if let Ok(vh) = toml::from_str::<VirtualHost>(&content) {
                 Self::upsert_vhost_vec(&mut cfg.vhosts, vh);
@@ -1946,13 +2223,7 @@ pub fn send_listening_fds(uds_stream: &UnixStream, fds: &[RawFd]) -> Result<(), 
     let iov = [IoSlice::new(payload)];
     let cmsg = [ControlMessage::ScmRights(fds)];
 
-    sendmsg::<()>(
-        uds_stream.as_raw_fd(),
-        &iov,
-        &cmsg,
-        MsgFlags::empty(),
-        None,
-    )?;
+    sendmsg::<()>(uds_stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)?;
     info!(
         count = fds.len(),
         "Đã chuyển giao thành công các socket FD qua SCM_RIGHTS"
@@ -1992,6 +2263,99 @@ pub fn recv_listening_fds(
     Ok(received_fds)
 }
 
+/// Tự động đối chiếu dòng chứng chỉ Certbot (`live/<domain>-0001` hoặc `archive/<domain>/fullchainN.pem`)
+/// khi tệp `live/<domain>/fullchain.pem` chưa tồn tại nhưng Certbot đã cấp chứng chỉ có hậu tố.
+fn resolve_letsencrypt_lineage_fallback(
+    expected_cert: &Path,
+    primary_domain: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let cert_dir = expected_cert.parent()?;
+    let live_base = cert_dir.parent()?;
+    if live_base.file_name().and_then(|n| n.to_str()) != Some("live") {
+        return None;
+    }
+    let prefix = format!("{primary_domain}-");
+
+    // 1. Ưu tiên `live/<domain>-*` (hậu tố mới nhất trước, ví dụ `-0002` trước `-0001`)
+    if let Ok(entries) = fs::read_dir(live_base) {
+        let mut suffixed: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&prefix))
+            })
+            .collect();
+        suffixed.sort();
+        suffixed.reverse();
+        for dir in suffixed {
+            let c = fs::canonicalize(dir.join("fullchain.pem"))
+                .unwrap_or_else(|_| dir.join("fullchain.pem"));
+            let k = fs::canonicalize(dir.join("privkey.pem"))
+                .unwrap_or_else(|_| dir.join("privkey.pem"));
+            if c.is_file() && k.is_file() {
+                return Some((c, k));
+            }
+        }
+    }
+
+    // 2. Đối chiếu `archive/<domain>-*` và `archive/<domain>` với cặp `fullchain<N>.pem` + `privkey<N>.pem` lớn nhất
+    let le_root = live_base.parent()?;
+    let archive_root = le_root.join("archive");
+    if let Ok(entries) = fs::read_dir(&archive_root) {
+        let mut arch_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == primary_domain || n.starts_with(&prefix))
+            })
+            .collect();
+        arch_dirs.sort();
+        arch_dirs.reverse();
+        for dir in arch_dirs {
+            if let Some(pair) = highest_numbered_archive_pair(&dir) {
+                return Some(pair);
+            }
+        }
+    }
+
+    None
+}
+
+fn highest_numbered_archive_pair(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best_num: Option<u32> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(num_str) = s
+            .strip_prefix("fullchain")
+            .and_then(|r| r.strip_suffix(".pem"))
+            && let Ok(n) = num_str.parse::<u32>()
+        {
+            let c = dir.join(format!("fullchain{n}.pem"));
+            let k = dir.join(format!("privkey{n}.pem"));
+            if c.is_file() && k.is_file() && best_num.is_none_or(|cur| n > cur) {
+                best_num = Some(n);
+            }
+        }
+    }
+    let n = best_num?;
+    let c = dir.join(format!("fullchain{n}.pem"));
+    let k = dir.join(format!("privkey{n}.pem"));
+    Some((
+        fs::canonicalize(&c).unwrap_or(c),
+        fs::canonicalize(&k).unwrap_or(k),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2028,12 +2392,14 @@ mod tests {
     #[test]
     fn test_default_conf_toml_parses_completely() {
         let raw = include_str!("../../../conf/ferrousx.toml");
-        let parsed: ServerConfig = toml::from_str(raw).expect("conf/ferrousx.toml must parse cleanly");
+        let parsed: ServerConfig =
+            toml::from_str(raw).expect("conf/ferrousx.toml must parse cleanly");
         assert_eq!(parsed.bind_http_addr, "0.0.0.0:80");
         assert_eq!(parsed.bind_https_addr, "0.0.0.0:443");
         assert!(parsed.enable_http3_quic);
         assert!(parsed.enable_phpmyadmin_route);
         assert!(!parsed.enable_dynamic_wwwroot_host);
+        assert!(!parsed.enable_panel_proxy);
         assert!(!parsed.tls.enable_zero_rtt);
         assert!(!parsed.server_tokens);
         assert!(parsed.admin_security.require_peer_uid_auth);
@@ -2066,7 +2432,8 @@ backend_protocol = "http1"
         send_listening_fds(&tx, &[pipe.as_raw_fd()]).expect("send fd");
         let received = recv_listening_fds(&rx, 4).expect("recv fd");
         assert_eq!(received.len(), 1);
-        unsafe { libc::close(received[0]) };
+        // SAFETY: the received fd is freshly duplicated by the kernel and owned by this test.
+        drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(received[0]) });
     }
 
     #[test]
@@ -2088,7 +2455,10 @@ INVALID KEY=123
             parsed.get("FERROUSX_WAF_MODE").map(String::as_str),
             Some("monitor")
         );
-        assert_eq!(parsed.get("FERROUSX_WORKERS").map(String::as_str), Some("4"));
+        assert_eq!(
+            parsed.get("FERROUSX_WORKERS").map(String::as_str),
+            Some("4")
+        );
         assert_eq!(
             parsed.get("RUST_LOG").map(String::as_str),
             Some("ferrousx=debug")
@@ -2108,7 +2478,9 @@ FERROUSX_WORKERS="2"
 FERROUSX_WAF_MODE="monitor"
 FERROUSX_ENABLE_HTTP3="false"
 FERROUSX_ADMIN_TOKEN_FILE="/etc/ferrousx/custom.token"
-FERROUSX_CONTROL_SOCKET="/run/ferrousx/custom.sock"
+FERROUSX_PANEL_UDS="/run/ferrousx/panel-uds.sock"
+FERROUSX_TLS_DIR="/etc/ferrousx/custom-ssl"
+FERROUSX_ENABLE_PANEL_PROXY="true"
 FERROUSX_DASHBOARD_ADDR="127.0.0.1:9191"
 "#,
         );
@@ -2118,14 +2490,194 @@ FERROUSX_DASHBOARD_ADDR="127.0.0.1:9191"
         assert_eq!(cfg.worker_threads, 2);
         assert_eq!(cfg.waf.mode, WafMode::Monitor);
         assert!(!cfg.enable_http3_quic);
+        assert!(cfg.enable_panel_proxy);
         assert_eq!(
             cfg.admin_security.token_file_path,
             PathBuf::from("/etc/ferrousx/custom.token")
         );
         assert_eq!(
             cfg.panel_control_socket,
-            PathBuf::from("/run/ferrousx/custom.sock")
+            PathBuf::from("/run/ferrousx/panel-uds.sock")
+        );
+        assert_eq!(
+            cfg.tls.cert_chain_path,
+            PathBuf::from("/etc/ferrousx/custom-ssl/fullchain.pem")
+        );
+        assert_eq!(
+            cfg.tls.private_key_path,
+            PathBuf::from("/etc/ferrousx/custom-ssl/privkey.pem")
         );
         assert_eq!(cfg.admin_security.dashboard_bind_addr, "127.0.0.1:9191");
+    }
+
+    #[test]
+    fn test_ferrous_panel_site_toml_schema_certbot_lineage_and_http_downgrade() {
+        let base = std::env::temp_dir().join(format!("fx_cfg_parity_{}", std::process::id()));
+        let sites_dir = base.join("sites");
+        let www_dir = base.join("wwwroot/shop.example.com");
+        let acme_dir = base.join("acme");
+        let le_arch = base.join("letsencrypt/archive/lineage.example.com");
+        let le_live_missing = base.join("letsencrypt/live/lineage.example.com");
+        let _ = fs::create_dir_all(&sites_dir);
+        let _ = fs::create_dir_all(&www_dir);
+        let _ = fs::create_dir_all(&acme_dir);
+        let _ = fs::create_dir_all(&le_arch);
+
+        // Write valid PEM header markers into archive/fullchain2.pem + privkey2.pem while live/<domain> is missing
+        fs::write(
+            le_arch.join("fullchain2.pem"),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        fs::write(
+            le_arch.join("privkey2.pem"),
+            "-----BEGIN PRIVATE KEY-----\nMIGH\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+
+        let htpasswd_file = base.join("admin.htpasswd");
+        fs::write(&htpasswd_file, "admin:$apr1$ab12cd34$xyz\n").unwrap();
+
+        // Site 1: Missing SSL files -> must gracefully downgrade to HTTP-only without failing reload
+        let site1 = format!(
+            r#"
+domain = "shop.example.com"
+server_names = ["shop.example.com", "www.shop.example.com"]
+root = "{www}"
+waf_mode = "block"
+rate_limit_rps = 120
+http3_quic = true
+
+[acme]
+prefix = "/.well-known/acme-challenge/"
+webroot = "{acme}"
+serve_before_redirect = true
+
+[ssl]
+enabled = true
+redirect_https = true
+cert_path = "{base}/missing/fullchain.pem"
+key_path = "{base}/missing/privkey.pem"
+
+[handler]
+kind = "static_spa"
+index_file = "index.html"
+spa_fallback = true
+clean_urls = true
+precompressed = true
+immutable_assets = true
+
+[[redirects]]
+source_path = "/legacy"
+target_url = "https://shop.example.com/modern"
+status_code = 302
+keep_query = true
+enabled = true
+
+[hotlink]
+enabled = true
+protected_extensions = ["jpg", ".webp"]
+allowed_domains = ["cdn.shop.example.com"]
+block_empty_referer = false
+
+[[directory_auth]]
+path = "/admin"
+label = "Shop Admin"
+htpasswd_file = "{htp}"
+enabled = true
+"#,
+            www = www_dir.display(),
+            acme = acme_dir.display(),
+            base = base.display(),
+            htp = htpasswd_file.display(),
+        );
+        fs::write(sites_dir.join("shop.example.com.toml"), site1).unwrap();
+
+        // Site 2: Certbot archive lineage reconciliation (`live/<domain>` absent, `archive/<domain>/fullchain2.pem` present)
+        let site2 = format!(
+            r#"
+domain = "lineage.example.com"
+server_names = ["lineage.example.com"]
+root = "{www}"
+
+[ssl]
+enabled = true
+redirect_https = true
+cert_path = "{live}/fullchain.pem"
+key_path = "{live}/privkey.pem"
+
+[handler]
+kind = "reverse_proxy"
+upstream = "http://127.0.0.1:3000"
+websocket = false
+pass_host_header = true
+forwarded_headers = true
+"#,
+            www = www_dir.display(),
+            live = le_live_missing.display(),
+        );
+        fs::write(sites_dir.join("lineage.example.com.toml"), site2).unwrap();
+
+        // Master config using Ferrous-Panel flat keys
+        let master_path = base.join("ferrousx.toml");
+        let master_toml = format!(
+            r#"
+workers = 4
+bind_http = "0.0.0.0:80"
+bind_https = "0.0.0.0:443"
+control_socket = "{base}/panel-admin.sock"
+admin_token_file = "{base}/admin.token"
+require_peer_uid_auth = true
+max_failed_attempts = 7
+brute_force_lockout_secs = 600
+waf_mode = "monitor"
+sites_dir = "{sites}"
+acme_webroot = "{acme}"
+enable_phpmyadmin_route = true
+phpmyadmin_upstream = "127.0.0.1:888"
+"#,
+            base = base.display(),
+            sites = sites_dir.display(),
+            acme = acme_dir.display(),
+        );
+        fs::write(&master_path, master_toml).unwrap();
+
+        let loaded =
+            ConfigManager::load_and_validate(&master_path, 1).expect("load Ferrous-Panel config");
+        assert_eq!(loaded.worker_threads, 4);
+        assert_eq!(loaded.waf.mode, WafMode::Monitor);
+        assert_eq!(loaded.admin_security.max_failed_attempts, 7);
+        assert_eq!(loaded.admin_security.brute_force_lockout_secs, 600);
+
+        let shop = loaded
+            .vhosts
+            .iter()
+            .find(|v| v.server_name == "shop.example.com")
+            .expect("shop vhost");
+        assert!(
+            !shop.ssl_enabled,
+            "missing cert must downgrade to HTTP-only"
+        );
+        assert!(!shop.redirect_https);
+        assert_eq!(shop.rate_limit_rps, 120);
+        assert!(
+            shop.spa_fallback && shop.clean_urls && shop.precompressed && shop.immutable_assets
+        );
+        assert_eq!(shop.redirects.len(), 1);
+        assert!(shop.hotlink.is_some());
+        assert_eq!(shop.directory_auth.len(), 1);
+
+        let lineage = loaded
+            .vhosts
+            .iter()
+            .find(|v| v.server_name == "lineage.example.com")
+            .expect("lineage vhost");
+        assert!(
+            lineage.ssl_enabled,
+            "Certbot archive fullchain2.pem must reconcile automatically"
+        );
+        assert!(!lineage.websocket_enabled);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

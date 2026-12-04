@@ -114,13 +114,13 @@ impl WebUiBruteForceTracker {
         let Ok(mut map) = self.attempts.lock() else {
             return false;
         };
-        if let Some((cnt, ts)) = map.get(&ip) {
-            if *cnt >= self.max_attempts {
-                if ts.elapsed() < self.lockout_dur {
-                    return true;
-                }
-                map.remove(&ip);
+        if let Some((cnt, ts)) = map.get(&ip)
+            && *cnt >= self.max_attempts
+        {
+            if ts.elapsed() < self.lockout_dur {
+                return true;
             }
+            map.remove(&ip);
         }
         false
     }
@@ -206,15 +206,13 @@ fn extract_token_from_headers(req_text: &str) -> Option<String> {
             if key.eq_ignore_ascii_case("x-ferrousx-token") && !val.is_empty() {
                 return Some(val.to_string());
             }
-            if key.eq_ignore_ascii_case("authorization") {
-                if let Some(bearer) = val
+            if key.eq_ignore_ascii_case("authorization")
+                && let Some(bearer) = val
                     .strip_prefix("Bearer ")
                     .or_else(|| val.strip_prefix("bearer "))
-                {
-                    if !bearer.trim().is_empty() {
-                        return Some(bearer.trim().to_string());
-                    }
-                }
+                && !bearer.trim().is_empty()
+            {
+                return Some(bearer.trim().to_string());
             }
         }
     }
@@ -228,13 +226,13 @@ fn verify_origin_allowed(req_text: &str, allowed_origins: &[String]) -> bool {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("origin") {
-                let origin = v.trim();
-                return allowed_origins
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(origin));
-            }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("origin")
+        {
+            let origin = v.trim();
+            return allowed_origins
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(origin));
         }
     }
     // Cho phép CLI cục bộ (curl trên 127.0.0.1) không gửi Origin header nhưng có gửi đúng Admin Token
@@ -304,7 +302,12 @@ fn route_authenticated_webui_request(
                 "xdp_passed_clean": snap.xdp_passed_clean,
                 "xdp_dropped_ddos": snap.xdp_dropped_ddos,
             });
-            ("200 OK", None, "application/json; charset=utf-8", json.to_string())
+            (
+                "200 OK",
+                None,
+                "application/json; charset=utf-8",
+                json.to_string(),
+            )
         }
         (_, "/api/status") => (
             "405 Method Not Allowed",
@@ -330,7 +333,12 @@ fn route_authenticated_webui_request(
                             "message": format!("Hot-Reload RCU + SNI thành công! Epoch hiện tại: v{new_epoch}"),
                             "epoch": new_epoch
                         });
-                        ("200 OK", None, "application/json; charset=utf-8", json.to_string())
+                        (
+                            "200 OK",
+                            None,
+                            "application/json; charset=utf-8",
+                            json.to_string(),
+                        )
                     }
                     Err(e) => {
                         warn!(error = %e, "WebUI Reload thất bại");
@@ -446,7 +454,8 @@ async fn handle_webui_client(
     if !is_authenticated {
         tracker.record_fail(peer_ip);
         warn!(%peer_ip, path, "Chặn truy cập API WebUI không có Admin Token hợp lệ");
-        let body = br#"{"success":false,"error":"401 Unauthorized: Missing or Invalid X-FerrousX-Token"}"#;
+        let body =
+            br#"{"success":false,"error":"401 Unauthorized: Missing or Invalid X-FerrousX-Token"}"#;
         write_secure_response(
             &mut stream,
             "401 Unauthorized",

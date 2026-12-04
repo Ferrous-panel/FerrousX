@@ -27,7 +27,7 @@ server_tokens = false
 alt_svc_max_age = 86400
 
 # 2. Giới hạn Bảo mật Giao thức HTTP/1.1, HTTP/2 & HTTP/3
-client_max_body_size = 104857600 # 100 MB
+client_max_body_size = 134217728 # 128 MiB (khớp chuẩn upload WordPress / Ferrous-Panel)
 max_request_line_bytes = 8192
 max_header_bytes = 32768
 client_header_timeout_ms = 15000
@@ -70,14 +70,16 @@ trusted_proxies = [
     "2c0f:f248::/32"
 ]
 
-# 4. Đường dẫn đồng bộ tự động với Ferrous-Panel v2.5.0 & phpMyAdmin
-panel_control_socket = "/run/ferrousx/admin.sock"
+# 4. Đường dẫn đồng bộ tự động với Ferrous-Panel v2.5.0 & SQL/DB Gateway (/phpadmin/, /phpmyadmin/, /pgadmin/)
+panel_control_socket = "/run/ferrousx/panel-admin.sock"
 sites_dir = "/etc/ferrousx/sites"
 panel_env_path = "/etc/ferrous-panel/panel.env"
 panel_admin_json_path = "/etc/ferrous-panel/admin.json"
 vhost_conf_dir = "/www/server/panel/vhost/ferrousx"
 phpmyadmin_upstream = "127.0.0.1:888"
 enable_phpmyadmin_route = true
+# Giữ cổng 80/443 dành riêng cho các Website (Panel chạy độc lập trên :8443 / cổng tùy chỉnh)
+enable_panel_proxy = false
 acme_webroot = "/www/acme"
 acme_challenge_prefix = "/.well-known/acme-challenge/"
 
@@ -117,16 +119,6 @@ cors_allowed_origins = ["http://127.0.0.1:9090", "http://localhost:9090"]
 require_peer_uid_auth = true
 
 # =============================================================================
-# CẤU HÌNH FERROUS-PANEL FALLBACK (KHI CHƯA CÓ /etc/ferrous-panel/panel.env)
-# =============================================================================
-[panel_admin]
-custom_domain = ""
-panel_port = 9999
-security_entrance = ""
-ssl_enabled = false
-wwwroot = "/www/wwwroot"
-
-# =============================================================================
 # CỤM MÁY CHỦ ĐÍCH (UPSTREAM BACKEND POOLS)
 # =============================================================================
 [upstreams.ferrous_panel_core]
@@ -134,7 +126,7 @@ strategy = "round_robin"
 keepalive_pool_size = 128
 
 [[upstreams.ferrous_panel_core.endpoints]]
-address = "127.0.0.1:9999"
+address = "127.0.0.1:8443"
 weight = 1
 max_fails = 3
 
@@ -160,15 +152,3 @@ waf_mode = "block"
 enable_etag = true
 pass_host_header = true
 forwarded_headers = true
-
-[[vhosts.routes]]
-path_prefix = "/phpadmin/"
-target_upstream = "phpmyadmin_backend"
-backend_protocol = "http1"
-timeout_ms = 60000
-
-[[vhosts.routes]]
-path_prefix = "/phpmyadmin/"
-target_upstream = "phpmyadmin_backend"
-backend_protocol = "http1"
-timeout_ms = 60000

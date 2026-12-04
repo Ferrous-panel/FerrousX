@@ -2,8 +2,8 @@
 //! Bộ đếm hiệu năng thời gian thực không khóa (Lock-Free Atomic Runtime Metrics)
 //! dùng chung cho các Worker HTTP/1.1/2/3, WAF, Reverse Proxy, FastCGI và Control Plane.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::ebpf::XdpPerCpuMetrics;

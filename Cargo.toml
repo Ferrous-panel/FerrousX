@@ -12,7 +12,6 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 authors = ["FerrousX Systems Architecture Team"]
 license = "Apache-2.0"
 
@@ -44,16 +43,18 @@ rustls = { version = "0.23.22", default-features = false, features = [
 tokio-rustls = "0.26.1"
 rustls-pemfile = "2.2.0"
 rcgen = "0.13"
-quinn = { version = "0.11.6", default-features = false, features = [
+quinn = { version = "=0.11.6", default-features = false, features = [
     "runtime-tokio",
     "rustls",
     "ring",
 ] }
+quinn-proto = "=0.11.9"
 h3 = "0.0.6"
 h3-quinn = "0.0.7"
 h2 = "0.4.7"
 httparse = "1.10.0"
 http = "1.2.0"
+subtle = "2.6"
 
 # --- Memory Optimization & Lock-Free Primitives ---
 bytes = "1.10.0"
@@ -68,7 +69,7 @@ toml = "0.8.19"
 notify = "8.0.0"
 
 # --- Compression & Observability ---
-async-compression = { version = "0.4.18", features = ["tokio", "brotli", "zstd"] }
+async-compression = { version = "0.4.18", features = ["tokio", "brotli", "zstd", "gzip"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
 thiserror = "2.0.11"
@@ -82,3 +83,9 @@ codegen-units = 1           # Tối đa hóa khả năng vector hóa (SIMD) củ
 panic = "unwind"            # Cho phép bắt panic ở ranh giới request/task, không sập toàn tiến trình
 strip = "symbols"
 overflow-checks = true      # Chống integer overflow im lặng trong bản Production Release
+
+[profile.vps]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true

@@ -527,6 +527,6 @@ echo -e "${GREEN} ✓ CÀI ĐẶT & GIA CỐ BẢO MẬT FERROUSX THÀNH CÔNG (
 echo -e "${GREEN} - Lệnh Admin Terminal  : sudo fx  (hoặc: sudo ferrousx-admin)${NC}"
 echo -e "${GREEN} - Lệnh CLI Điều khiển  : sudo ferrousx-ctl status | reload | test${NC}"
 echo -e "${GREEN} - Admin Token (0600)   : /etc/ferrousx/admin.token${NC}"
-echo -e "${GREEN} - phpMyAdmin nội bộ    : 127.0.0.1:888 (truy cập qua /phpadmin/)${NC}"
+echo -e "${GREEN} - SQL & DB Gateway     : 127.0.0.1:888 (truy cập qua /phpadmin/ | /phpmyadmin/ | /pgadmin/)${NC}"
 echo -e "${GREEN} - Bản sao lưu Rollback : ${BACKUP_DIR}${NC}"
 echo -e "${GREEN}======================================================================${NC}"
