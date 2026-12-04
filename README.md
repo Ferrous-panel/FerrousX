@@ -216,8 +216,8 @@ FerrousX đồng bộ trực tiếp với **Ferrous-Panel v2.5.0 (`https://githu
    - Mỗi website do Ferrous-Panel tạo ra dưới dạng tệp TOML (`[site]`, `[handler]`, `[ssl]`, `[acme]`, `[upstreams]`) được nạp tự động qua File Watcher (`notify`) và `SIGHUP` kèm chứng chỉ Let's Encrypt SNI riêng biệt.
 3. **Tương thích `ferrousx-bin --check-config`**:
    - Hỗ trợ đầy đủ cờ `--check-config`, `-t`, `--test` để Ferrous-Panel xác thực cú pháp cấu hình và chứng chỉ TLS trước khi reload.
-4. **Định tuyến phpMyAdmin qua Cloudflare (`/phpadmin/`, `/phpmyadmin/`)**:
-   - Vì Cloudflare Proxy chặn cổng `888`, FerrousX tự động định tuyến `/phpadmin/` và `/phpmyadmin/` trên cổng `80`/`443` về dịch vụ nội bộ `127.0.0.1:888` (`User=www-data`, cô lập hoàn toàn trên Loopback).
+4. **Định tuyến phpMyAdmin qua Cloudflare (`/phpadmin/`, `/phpmyadmin/`, `/pgadmin/`)**:
+   - Vì Cloudflare Proxy chặn cổng `888`, FerrousX tự động định tuyến `/phpadmin/`, `/phpmyadmin/` và `/pgadmin/` trên cổng `80`/`443` về dịch vụ nội bộ `127.0.0.1:888` (`User=www-data`, cô lập hoàn toàn trên Loopback).
 
 ---
 

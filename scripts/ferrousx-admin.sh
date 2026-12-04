@@ -63,7 +63,7 @@ show_overview() {
         echo -e " • Trạng thái FerrousX : ${RED}INACTIVE / STOPPED${NC}"
     fi
     if systemctl is-active --quiet ferrous-pma.service 2>/dev/null; then
-        echo -e " • phpMyAdmin Nội bộ   : ${GREEN}ACTIVE (127.0.0.1:888 -> /phpadmin/)${NC}"
+        echo -e " • phpMyAdmin Nội bộ   : ${GREEN}ACTIVE (127.0.0.1:888 -> /phpadmin/ | /phpmyadmin/ | /pgadmin/)${NC}"
     else
         echo -e " • phpMyAdmin Nội bộ   : ${YELLOW}STANDBY / NOT INSTALLED${NC}"
     fi

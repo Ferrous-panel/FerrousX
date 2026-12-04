@@ -26,9 +26,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tracing::{error, info, warn};
 
-use ferrousx_config::config::{
-    load_default_env_map, resolve_env_var, ConfigManager, ServerConfig,
-};
+use ferrousx_config::config::{ConfigManager, ServerConfig, load_default_env_map, resolve_env_var};
 use ferrousx_core::metrics::EngineRuntimeStats;
 use ferrousx_core::worker::spawn_thread_per_core_workers;
 use ferrousx_http::acme::AcmeCertManager;
@@ -125,8 +123,13 @@ fn parse_startup_options() -> StartupOptions {
 }
 
 /// Nạp và xác thực cặp chứng chỉ PEM + khóa bí mật bằng `rustls` ring provider
+/// (Hỗ trợ đầy đủ symlink của Certbot `/etc/letsencrypt/live/*` -> `archive/*`)
 fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>> {
-    let cert_file = File::open(cert_path)
+    let resolved_cert =
+        std::fs::canonicalize(cert_path).unwrap_or_else(|_| cert_path.to_path_buf());
+    let resolved_key = std::fs::canonicalize(key_path).unwrap_or_else(|_| key_path.to_path_buf());
+
+    let cert_file = File::open(&resolved_cert)
         .with_context(|| format!("cannot open certificate file {}", cert_path.display()))?;
     let mut cert_reader = BufReader::new(cert_file);
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
@@ -142,23 +145,21 @@ fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<Certified
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::symlink_metadata(key_path) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!("refusing to load symlinked private key: {}", key_path.display());
-            }
+        if let Ok(meta) = std::fs::metadata(&resolved_key) {
             let mode = meta.permissions().mode() & 0o777;
             if (mode & 0o077) != 0 {
                 warn!(
-                    key = %key_path.display(),
+                    key = %resolved_key.display(),
                     mode = format!("{mode:#o}"),
                     "Khóa bí mật TLS có quyền truy cập quá rộng (> 0600); tự động siết quyền về 0600"
                 );
-                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+                let _ =
+                    std::fs::set_permissions(&resolved_key, std::fs::Permissions::from_mode(0o600));
             }
         }
     }
 
-    let key_file = File::open(key_path)
+    let key_file = File::open(&resolved_key)
         .with_context(|| format!("cannot open private key file {}", key_path.display()))?;
     let mut key_reader = BufReader::new(key_file);
     let private_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
@@ -190,7 +191,8 @@ fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<Certified
 
 /// Bộ phân giải chứng chỉ SNI động (Dynamic SNI Resolver) hỗ trợ cập nhật nguyên tử khi SIGHUP / Hot-Reload.
 /// Tự động chọn chứng chỉ Let's Encrypt riêng cho từng domain trong `/etc/ferrousx/sites/*.toml`,
-/// và fallback về chứng chỉ SAN mặc định (`/etc/ferrousx/ssl/fullchain.pem`) khi truy cập qua IP hoặc Cloudflare Full SSL.
+/// hỗ trợ khớp chéo `www.` <-> apex, wildcard `*.domain`, và fallback về chứng chỉ SAN mặc định
+/// (`/etc/ferrousx/ssl/fullchain.pem`) khi truy cập qua IP hoặc Cloudflare Full SSL.
 #[derive(Debug)]
 struct DynamicSniResolver {
     sni_map: RwLock<HashMap<String, Arc<CertifiedKey>>>,
@@ -209,17 +211,16 @@ impl DynamicSniResolver {
     }
 
     fn swap_from_config(&self, cfg: &ServerConfig) {
-        if let Ok(map) = build_sni_cert_map(cfg) {
-            if let Ok(mut guard) = self.sni_map.write() {
-                *guard = map;
-            }
+        if let Ok(map) = build_sni_cert_map(cfg)
+            && let Ok(mut guard) = self.sni_map.write()
+        {
+            *guard = map;
         }
         if let Ok(fallback) =
             load_certified_key(&cfg.tls.cert_chain_path, &cfg.tls.private_key_path)
+            && let Ok(mut guard) = self.fallback_cert.write()
         {
-            if let Ok(mut guard) = self.fallback_cert.write() {
-                *guard = fallback;
-            }
+            *guard = fallback;
         }
     }
 }
@@ -232,6 +233,24 @@ impl ResolvesServerCert for DynamicSniResolver {
                 if let Some(cert) = guard.get(&sni) {
                     return Some(Arc::clone(cert));
                 }
+                if let Some(stripped) = sni.strip_prefix("www.") {
+                    if let Some(cert) = guard.get(stripped) {
+                        return Some(Arc::clone(cert));
+                    }
+                } else {
+                    let with_www = format!("www.{sni}");
+                    if let Some(cert) = guard.get(&with_www) {
+                        return Some(Arc::clone(cert));
+                    }
+                }
+                if let Some((_, parent)) = sni.split_once('.')
+                    && !parent.is_empty()
+                {
+                    let wildcard = format!("*.{parent}");
+                    if let Some(cert) = guard.get(&wildcard) {
+                        return Some(Arc::clone(cert));
+                    }
+                }
             }
         }
         self.fallback_cert.read().ok().map(|g| Arc::clone(&g))
@@ -243,13 +262,33 @@ fn build_sni_cert_map(cfg: &ServerConfig) -> Result<HashMap<String, Arc<Certifie
     let mut map = HashMap::new();
     for vhost in &cfg.vhosts {
         if vhost.ssl_enabled {
-            let cert_path = vhost.ssl_cert_path.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("missing ssl.cert_path for site {}", vhost.server_name)
-            })?;
-            let key_path = vhost.ssl_key_path.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("missing ssl.key_path for site {}", vhost.server_name)
-            })?;
-            let certified = load_certified_key(cert_path, key_path)?;
+            let Some(cert_path) = vhost.ssl_cert_path.as_ref() else {
+                warn!(site = %vhost.server_name, "missing ssl.cert_path — using fallback TLS cert");
+                continue;
+            };
+            let Some(key_path) = vhost.ssl_key_path.as_ref() else {
+                warn!(site = %vhost.server_name, "missing ssl.key_path — using fallback TLS cert");
+                continue;
+            };
+            if !cert_path.is_file() || !key_path.is_file() {
+                warn!(
+                    site = %vhost.server_name,
+                    cert = %cert_path.display(),
+                    "SSL certificate file missing on disk — falling back to default X.509 cert"
+                );
+                continue;
+            }
+            let certified = match load_certified_key(cert_path, key_path) {
+                Ok(c) => c,
+                Err(err) => {
+                    warn!(
+                        domain = %vhost.server_name,
+                        error = %err,
+                        "Skipping unreadable TLS certificate for vhost — falling back to default X.509 cert"
+                    );
+                    continue;
+                }
+            };
             map.insert(
                 vhost.server_name.to_ascii_lowercase(),
                 Arc::clone(&certified),
@@ -286,11 +325,7 @@ fn validate_configuration_for_cli(path: &Path) -> Result<(usize, String, String)
     // Xác thực toàn bộ cặp chứng chỉ TLS trong sites/*.toml bằng rustls
     let _ = build_sni_cert_map(&cfg)?;
 
-    let site_count = cfg
-        .vhosts
-        .iter()
-        .filter(|v| v.server_name != "_")
-        .count();
+    let site_count = cfg.vhosts.iter().filter(|v| v.server_name != "_").count();
 
     Ok((site_count, http_addr.to_string(), https_addr.to_string()))
 }
@@ -330,6 +365,10 @@ fn main() -> Result<()> {
 
     let env_defaults = load_default_env_map();
     let log_filter = resolve_env_var("RUST_LOG", &env_defaults)
+        .or_else(|| {
+            resolve_env_var("FERROUSX_LOG_LEVEL", &env_defaults)
+                .map(|lvl| format!("ferrousx={}", lvl.trim()))
+        })
         .and_then(|spec| tracing_subscriber::EnvFilter::try_new(spec).ok())
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("ferrousx=info"));
 
@@ -370,8 +409,7 @@ fn main() -> Result<()> {
     // 4. Khởi tạo bộ đếm hiệu năng lock-free, ACME manager & TLS/QUIC (Dynamic SNI + ALPN h2,http/1.1)
     let stats = EngineRuntimeStats::new();
     let acme_mgr = Arc::new(AcmeCertManager::new("admin@localhost"));
-    let (tls_acceptor, quinn_server_cfg, sni_resolver) =
-        build_tls_and_quic_configs(&config_mgr)?;
+    let (tls_acceptor, quinn_server_cfg, sni_resolver) = build_tls_and_quic_configs(&config_mgr)?;
 
     // 5. Khởi chạy Control-Plane lắng nghe SIGHUP & File Watcher (sites/*.toml + panel.env + admin.json + ferrousx.toml)
     spawn_signal_reload_watcher(Arc::clone(&config_mgr), Arc::clone(&sni_resolver));
@@ -458,14 +496,8 @@ fn main() -> Result<()> {
 /// Sinh chứng chỉ TLS tự ký (Fallback SAN Certificate) bằng Rust thuần nếu chưa tồn tại,
 /// đảm bảo cổng 443 luôn khởi động thành công ngay lần chạy đầu tiên (tránh Cloudflare Error 521).
 fn ensure_tls_certificate(cert_path: &Path, key_path: &Path, custom_domain: &str) -> Result<()> {
-    let cert_ready = cert_path
-        .metadata()
-        .map(|m| m.len() > 0)
-        .unwrap_or(false);
-    let key_ready = key_path
-        .metadata()
-        .map(|m| m.len() > 0)
-        .unwrap_or(false);
+    let cert_ready = cert_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+    let key_ready = key_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
 
     if cert_ready && key_ready {
         return Ok(());
@@ -496,13 +528,39 @@ fn ensure_tls_certificate(cert_path: &Path, key_path: &Path, custom_domain: &str
     let domain = custom_domain.trim();
     if !domain.is_empty() && !sans.iter().any(|s| s.eq_ignore_ascii_case(domain)) {
         sans.push(domain.to_string());
+        if !domain.starts_with("www.") {
+            let www_domain = format!("www.{domain}");
+            if !sans.iter().any(|s| s.eq_ignore_ascii_case(&www_domain)) {
+                sans.push(www_domain);
+            }
+        }
     }
 
-    let certified = rcgen::generate_simple_self_signed(sans)
-        .context("Không thể sinh chứng chỉ TLS tự ký fallback bằng rcgen")?;
+    let env_defaults = load_default_env_map();
+    if let Some(server_ip) = resolve_env_var("FERROUSX_SERVER_IP", &env_defaults) {
+        let ip_trimmed = server_ip.trim();
+        if !ip_trimmed.is_empty() && !sans.iter().any(|s| s.eq_ignore_ascii_case(ip_trimmed)) {
+            sans.push(ip_trimmed.to_string());
+        }
+    }
 
-    let cert_pem = certified.cert.pem();
-    let key_pem = certified.key_pair.serialize_pem();
+    let mut cert_params = rcgen::CertificateParams::new(sans)
+        .context("Không thể tạo tham số chứng chỉ TLS X.509 fallback")?;
+    cert_params.is_ca = rcgen::IsCa::NoCa;
+    cert_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    cert_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+
+    let key_pair = rcgen::KeyPair::generate()
+        .context("Không thể sinh cặp khóa ECDSA cho chứng chỉ TLS fallback")?;
+    let cert = cert_params
+        .self_signed(&key_pair)
+        .context("Không thể tự ký chứng chỉ TLS X.509 v3 fallback bằng rcgen")?;
+
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
 
     std::fs::write(cert_path, cert_pem.as_bytes())
         .with_context(|| format!("Không thể ghi chứng chỉ TLS tại {}", cert_path.display()))?;
@@ -519,7 +577,7 @@ fn ensure_tls_certificate(cert_path: &Path, key_path: &Path, custom_domain: &str
     info!(
         cert = %cert_path.display(),
         key = %key_path.display(),
-        "Đã tự động sinh chứng chỉ TLS SAN dự phòng (chmod 600 cho privkey.pem)"
+        "Đã tự động sinh chứng chỉ TLS X.509 v3 SAN dự phòng (chmod 600 cho privkey.pem)"
     );
     Ok(())
 }
@@ -629,24 +687,21 @@ fn spawn_config_file_watcher(
             let vhost_dir = cfg.vhost_conf_dir.clone();
 
             let mut watch_dirs: Vec<PathBuf> = Vec::new();
-            if let Some(parent) = main_cfg_path.parent() {
-                if parent.exists() {
+            if let Some(parent) = main_cfg_path.parent()
+                && parent.exists() {
                     watch_dirs.push(parent.to_path_buf());
                 }
-            }
             if sites_dir.exists() && !watch_dirs.contains(&sites_dir) {
                 watch_dirs.push(sites_dir.clone());
             }
-            if let Some(parent) = panel_env_path.parent() {
-                if parent.exists() && !watch_dirs.contains(&parent.to_path_buf()) {
+            if let Some(parent) = panel_env_path.parent()
+                && parent.exists() && !watch_dirs.contains(&parent.to_path_buf()) {
                     watch_dirs.push(parent.to_path_buf());
                 }
-            }
-            if let Some(parent) = admin_json_path.parent() {
-                if parent.exists() && !watch_dirs.contains(&parent.to_path_buf()) {
+            if let Some(parent) = admin_json_path.parent()
+                && parent.exists() && !watch_dirs.contains(&parent.to_path_buf()) {
                     watch_dirs.push(parent.to_path_buf());
                 }
-            }
             if vhost_dir.exists() && !watch_dirs.contains(&vhost_dir) {
                 watch_dirs.push(vhost_dir.clone());
             }
@@ -725,11 +780,17 @@ fn build_tls_and_quic_configs(
 
     let sni_resolver = Arc::new(DynamicSniResolver::new(initial_sni_map, fallback_cert));
 
-    // 1. Cấu hình TLS 1.3/1.2 cho TCP (HTTP/2 & HTTP/1.1 — Dynamic SNI + Cloudflare SSL Full tương thích)
+    // 1. Cấu hình TLS 1.3/1.2 cho TCP (HTTP/2 & HTTP/1.1 — Dynamic SNI + Session Cache Hardening + Cloudflare SSL Full)
     let mut tcp_tls_cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::clone(&sni_resolver) as Arc<dyn ResolvesServerCert>);
     tcp_tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    tcp_tls_cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
+    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+        tcp_tls_cfg.ticketer = ticketer;
+    }
+    tcp_tls_cfg.send_tls13_tickets = 2;
+    tcp_tls_cfg.max_early_data_size = 0;
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tcp_tls_cfg));
 
     // 2. Cấu hình TLS 1.3 + QUIC Transport cho UDP (HTTP/3 — Dynamic SNI)

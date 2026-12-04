@@ -14,3 +14,4 @@ libc.workspace = true
 bytes.workspace = true
 bumpalo.workspace = true
 tracing.workspace = true
+anyhow.workspace = true

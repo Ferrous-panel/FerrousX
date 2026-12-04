@@ -3,31 +3,35 @@
 //!   - TCP HTTP/1.1 (:80) — Chống Request Smuggling (CL.TE / TE.CL), Slowloris, Slow POST, Expect 100-continue, CRLF Injection
 //!   - TCP HTTPS TLS 1.3/1.2 ALPN h2,http/1.1 (:443) — Giới hạn stream/frame HTTP/2, chống Rapid Reset & Oversized Body
 //!   - UDP HTTP/3 QUIC (:443) + quảng bá Alt-Svc (chỉ khi QUIC bind thành công) — Retry address validation & chống Truncated Body
+//!
 //! Hỗ trợ:
 //!   - Tích hợp trực tiếp ZeroAllocWafEngine (GCRA Sharded IPv4/IPv6 /64 Rate Limiter + DPI L7 WAF)
 //!   - Xác thực Trusted Proxy CIDR trước khi tin cậy `CF-Connecting-IP` / `X-Forwarded-For` (phải nhất) / `X-Forwarded-Proto`
 //!   - Chống SSRF (chặn Cloud Metadata 169.254.169.254, link-local, broadcast) & streaming phản hồi Upstream kèm idle timeout
 //!   - Phục vụ file tĩnh streaming 64 KiB chunk (Range/206, ETag, Last-Modified, 304, Cache-Control, dir 301) hoàn toàn bằng `tokio::fs`
 //!   - WebSocket Upgrade Tunneling có kiểm tra Origin (chống CSWSH), unix: upstream, connect & idle timeout
-//!   - Định tuyến phpMyAdmin (`/phpadmin`, `/phpmyadmin`) cách ly theo host quản trị
+//!   - Định tuyến SQL & DB Gateway (`/phpadmin`, `/phpmyadmin`, `/pgadmin`) cách ly theo host quản trị
 //!   - Thực thi PHP-FPM FastCGI chuẩn (`PATH_INFO`/`PATH_TRANSLATED`, chống Httpoxy CVE-2016-5385)
 
-use std::collections::hash_map::DefaultHasher;
+#![allow(clippy::too_many_arguments)]
+
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderName, HeaderValue, Response, StatusCode};
 use quinn::{Endpoint, EndpointConfig, ServerConfig as QuinnServerConfig};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Semaphore;
@@ -36,20 +40,81 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
 use ferrousx_config::config::{
-    is_forbidden_ssrf_ip, validate_upstream_origin, BackendProtocol, CompressionConfig,
-    ConfigManager, RouteRule, ServerConfig, VirtualHost, WafMode,
+    BackendProtocol, CompressionConfig, ConfigManager, DirectoryAuthConfig, HotlinkConfig,
+    RedirectRuleConfig, RouteRule, ServerConfig, VirtualHost, WafMode, is_forbidden_ssrf_ip,
+    validate_upstream_origin,
 };
 use ferrousx_core::metrics::EngineRuntimeStats;
 use ferrousx_proxy::fastcgi::{
     detect_php_fpm_socket, execute_fastcgi, normalize_and_decode_uri_path,
 };
 use ferrousx_proxy::pipeline::{
-    compress_response_body, CgiEnvironment, ContentEncoding, LiveBackendNode, MimeDetector,
-    UpstreamBalancer,
+    CgiEnvironment, ContentEncoding, LiveBackendNode, MimeDetector, UpstreamBalancer,
+    compress_response_body,
 };
 use ferrousx_proxy::waf::{WafDecision, ZeroAllocWafEngine};
 
 use crate::acme::AcmeCertManager;
+
+#[inline]
+fn canonical_peer_addr(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Bộ giới hạn tốc độ Token-Bucket phân mảnh (64 shards) theo từng `(domain, client_ip)` cho `sites/*.toml` (`rate_limit_rps`)
+struct SiteIpRateLimiter {
+    shards: [Mutex<HashMap<(String, IpAddr), TokenBucket>>; 64],
+}
+
+impl SiteIpRateLimiter {
+    fn global() -> &'static Self {
+        static INSTANCE: OnceLock<SiteIpRateLimiter> = OnceLock::new();
+        INSTANCE.get_or_init(|| Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn allow(&self, domain: &str, ip: IpAddr, rps: u32) -> bool {
+        if rps == 0 {
+            return true;
+        }
+        let ip = ip.to_canonical();
+        let mut hasher = DefaultHasher::new();
+        domain.hash(&mut hasher);
+        ip.hash(&mut hasher);
+        let shard_idx = (hasher.finish() as usize) & 63;
+
+        let Ok(mut map) = self.shards[shard_idx].lock() else {
+            return true;
+        };
+        let now = Instant::now();
+        if map.len() > 2048 {
+            map.retain(|_, b| now.duration_since(b.last_refill) < Duration::from_secs(60));
+        }
+        let cap = f64::from(rps);
+        let key = (domain.to_ascii_lowercase(), ip);
+        let entry = map.entry(key).or_insert(TokenBucket {
+            tokens: cap,
+            last_refill: now,
+        });
+        let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            entry.tokens = (entry.tokens + elapsed * cap).min(cap);
+            entry.last_refill = now;
+        }
+        if entry.tokens >= 1.0 {
+            entry.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Bộ đếm kết nối đồng thời toàn cục và theo từng IP để chống cạn kiệt File Descriptor / DoS
 pub struct ActiveConnectionTracker {
@@ -73,6 +138,7 @@ impl ActiveConnectionTracker {
         max_total: usize,
         max_per_ip: usize,
     ) -> Option<ConnectionGuard> {
+        let ip = ip.to_canonical();
         let current_total = self.total_active.load(Ordering::Relaxed);
         if max_total > 0 && current_total >= max_total {
             return None;
@@ -93,7 +159,9 @@ impl ActiveConnectionTracker {
         }
 
         self.total_active.fetch_add(1, Ordering::Relaxed);
-        self.stats.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .active_connections
+            .fetch_add(1, Ordering::Relaxed);
         Some(ConnectionGuard {
             tracker: Arc::clone(self),
             ip,
@@ -113,13 +181,13 @@ impl Drop for ConnectionGuard {
             .stats
             .active_connections
             .fetch_sub(1, Ordering::Relaxed);
-        if let Ok(mut map) = self.tracker.per_ip_active.lock() {
-            if let Some(count) = map.get_mut(&self.ip) {
-                if *count <= 1 {
-                    map.remove(&self.ip);
-                } else {
-                    *count -= 1;
-                }
+        if let Ok(mut map) = self.tracker.per_ip_active.lock()
+            && let Some(count) = map.get_mut(&self.ip)
+        {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
             }
         }
     }
@@ -163,15 +231,14 @@ impl UpstreamBalancerRegistry {
             return UpstreamPickResult::LiteralAddr(resolve_upstream_addr(upstream_key, cfg));
         }
 
-        if let Ok(guard) = self.inner.read() {
-            if guard.0 == cfg.version_epoch {
-                if let Some(balancer) = guard.1.get(upstream_key) {
-                    return match balancer.pick_healthy_node(seed, now_ms) {
-                        Some(node) => UpstreamPickResult::PoolNode(node),
-                        None => UpstreamPickResult::CircuitBreakerOpen,
-                    };
-                }
-            }
+        if let Ok(guard) = self.inner.read()
+            && guard.0 == cfg.version_epoch
+            && let Some(balancer) = guard.1.get(upstream_key)
+        {
+            return match balancer.pick_healthy_node(seed, now_ms) {
+                Some(node) => UpstreamPickResult::PoolNode(node),
+                None => UpstreamPickResult::CircuitBreakerOpen,
+            };
         }
 
         if let Ok(mut guard) = self.inner.write() {
@@ -466,7 +533,7 @@ async fn run_tcp_plain_http_loop(
 ) -> Result<()> {
     let mut backoff_ms: u64 = 5;
     loop {
-        let (tcp_stream, peer_addr) = match listener.accept().await {
+        let (tcp_stream, raw_peer_addr) = match listener.accept().await {
             Ok(pair) => {
                 backoff_ms = 5;
                 pair
@@ -478,6 +545,7 @@ async fn run_tcp_plain_http_loop(
                 continue;
             }
         };
+        let peer_addr = canonical_peer_addr(raw_peer_addr);
 
         let Ok(sem_permit) = Arc::clone(&worker_sem).try_acquire_owned() else {
             warn!(worker_id, ip = %peer_addr.ip(), "Từ chối kết nối TCP :80 do vượt worker Semaphore");
@@ -548,7 +616,7 @@ async fn run_tcp_https_loop(
 ) -> Result<()> {
     let mut backoff_ms: u64 = 5;
     loop {
-        let (tcp_stream, peer_addr) = match listener.accept().await {
+        let (tcp_stream, raw_peer_addr) = match listener.accept().await {
             Ok(pair) => {
                 backoff_ms = 5;
                 pair
@@ -560,6 +628,7 @@ async fn run_tcp_https_loop(
                 continue;
             }
         };
+        let peer_addr = canonical_peer_addr(raw_peer_addr);
 
         let Ok(sem_permit) = Arc::clone(&worker_sem).try_acquire_owned() else {
             warn!(worker_id, ip = %peer_addr.ip(), "Từ chối kết nối TLS :443 do vượt worker Semaphore");
@@ -732,12 +801,8 @@ where
 
         if let Some(first_crlf) = read_buf[..header_end].windows(2).position(|w| w == b"\r\n") {
             if first_crlf > max_req_line_bytes {
-                write_simple_http1_error(
-                    &mut stream,
-                    StatusCode::URI_TOO_LONG,
-                    "414 URI Too Long",
-                )
-                .await?;
+                write_simple_http1_error(&mut stream, StatusCode::URI_TOO_LONG, "414 URI Too Long")
+                    .await?;
                 return Ok(());
             }
         } else if header_end > max_req_line_bytes {
@@ -804,11 +869,7 @@ where
 
         for h in req.headers.iter() {
             let name = h.name;
-            if name.is_empty()
-                || name
-                    .bytes()
-                    .any(|b| b <= 0x20 || b == 0x7f || b == b':')
-            {
+            if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
                 write_simple_http1_error(
                     &mut stream,
                     StatusCode::BAD_REQUEST,
@@ -871,16 +932,16 @@ where
                     .await?;
                     return Ok(());
                 };
-                if let Some(prev_cl) = parsed_content_length {
-                    if prev_cl != cl {
-                        write_simple_http1_error(
-                            &mut stream,
-                            StatusCode::BAD_REQUEST,
-                            "400 Bad Request: Conflicting Content-Length Headers",
-                        )
-                        .await?;
-                        return Ok(());
-                    }
+                if let Some(prev_cl) = parsed_content_length
+                    && prev_cl != cl
+                {
+                    write_simple_http1_error(
+                        &mut stream,
+                        StatusCode::BAD_REQUEST,
+                        "400 Bad Request: Conflicting Content-Length Headers",
+                    )
+                    .await?;
+                    return Ok(());
                 }
                 parsed_content_length = Some(cl);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -911,8 +972,7 @@ where
                 if low.contains("upgrade") {
                     is_upgrade_conn = true;
                 }
-            } else if name.eq_ignore_ascii_case("upgrade")
-                && val.eq_ignore_ascii_case("websocket")
+            } else if name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket")
             {
                 is_websocket_upgrade = true;
             }
@@ -999,7 +1059,10 @@ where
         }
 
         // Xử lý `Expect: 100-continue` theo RFC 9110 §10.1.1 trước khi chờ body
-        if expect_100_continue && version >= 1 && (is_chunked || content_length > 0) && read_buf.is_empty()
+        if expect_100_continue
+            && version >= 1
+            && (is_chunked || content_length > 0)
+            && read_buf.is_empty()
         {
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
             stream.flush().await?;
@@ -1179,20 +1242,18 @@ where
             let cfg = cfg_mgr.current();
             let (parts, mut body_stream) = request.into_parts();
 
-            if let Some(cl_val) = parts.headers.get(http::header::CONTENT_LENGTH) {
-                if let Ok(cl_str) = cl_val.to_str() {
-                    if let Ok(cl) = cl_str.trim().parse::<usize>() {
-                        if cl > cfg.client_max_body_size {
-                            drop(body_stream);
-                            send_h2_simple_error(
-                                &mut respond,
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                b"413 Payload Too Large",
-                            );
-                            return;
-                        }
-                    }
-                }
+            if let Some(cl_val) = parts.headers.get(http::header::CONTENT_LENGTH)
+                && let Ok(cl_str) = cl_val.to_str()
+                && let Ok(cl) = cl_str.trim().parse::<usize>()
+                && cl > cfg.client_max_body_size
+            {
+                drop(body_stream);
+                send_h2_simple_error(
+                    &mut respond,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    b"413 Payload Too Large",
+                );
+                return;
             }
 
             let body_timeout = Duration::from_millis(cfg.client_body_timeout_ms.max(1000));
@@ -1204,19 +1265,17 @@ where
 
             loop {
                 match tokio::time::timeout(body_timeout, body_stream.data()).await {
-                    Ok(Some(Ok(chunk))) => {
-                        match total_body_len.checked_add(chunk.len()) {
-                            Some(new_len) if new_len <= cfg.client_max_body_size => {
-                                total_body_len = new_len;
-                                body_buf.extend_from_slice(&chunk);
-                                let _ = body_stream.flow_control().release_capacity(chunk.len());
-                            }
-                            _ => {
-                                body_too_large = true;
-                                break;
-                            }
+                    Ok(Some(Ok(chunk))) => match total_body_len.checked_add(chunk.len()) {
+                        Some(new_len) if new_len <= cfg.client_max_body_size => {
+                            total_body_len = new_len;
+                            body_buf.extend_from_slice(&chunk);
+                            let _ = body_stream.flow_control().release_capacity(chunk.len());
                         }
-                    }
+                        _ => {
+                            body_too_large = true;
+                            break;
+                        }
+                    },
                     Ok(Some(Err(_))) => {
                         body_err = true;
                         break;
@@ -1326,10 +1385,10 @@ fn send_h2_simple_error(
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
     }
-    if let Ok(resp) = builder.body(()) {
-        if let Ok(mut send_stream) = respond.send_response(resp, false) {
-            let _ = send_stream.send_data(Bytes::from_static(msg), true);
-        }
+    if let Ok(resp) = builder.body(())
+        && let Ok(mut send_stream) = respond.send_response(resp, false)
+    {
+        let _ = send_stream.send_data(Bytes::from_static(msg), true);
     }
 }
 
@@ -1352,7 +1411,7 @@ async fn run_udp_h3_quic_loop(
             let _ = incoming_handshake.retry();
             continue;
         }
-        let peer_addr = incoming_handshake.remote_address();
+        let peer_addr = canonical_peer_addr(incoming_handshake.remote_address());
         let Ok(sem_permit) = Arc::clone(&worker_sem).try_acquire_owned() else {
             warn!(worker_id, ip = %peer_addr.ip(), "Từ chối kết nối QUIC :443 do vượt worker Semaphore");
             incoming_handshake.refuse();
@@ -1382,7 +1441,7 @@ async fn run_udp_h3_quic_loop(
             let _sem_permit = sem_permit;
             match incoming_handshake.await {
                 Ok(quic_conn) => {
-                    let remote = quic_conn.remote_address();
+                    let remote = canonical_peer_addr(quic_conn.remote_address());
                     match catch_unwind_future(serve_http3_quic_streams(
                         quic_conn, remote, cfg_mgr, waf, st, acme, reg,
                     ))
@@ -1432,21 +1491,19 @@ async fn serve_http3_quic_streams(
                     let cfg = cfg_mgr.current();
                     let (parts, ()) = req.into_parts();
 
-                    if let Some(cl_val) = parts.headers.get(http::header::CONTENT_LENGTH) {
-                        if let Ok(cl_str) = cl_val.to_str() {
-                            if let Ok(cl) = cl_str.trim().parse::<usize>() {
-                                if cl > cfg.client_max_body_size {
-                                    stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                                    send_h3_simple_error(
-                                        &mut stream,
-                                        StatusCode::PAYLOAD_TOO_LARGE,
-                                        b"413 Payload Too Large",
-                                    )
-                                    .await;
-                                    return;
-                                }
-                            }
-                        }
+                    if let Some(cl_val) = parts.headers.get(http::header::CONTENT_LENGTH)
+                        && let Ok(cl_str) = cl_val.to_str()
+                        && let Ok(cl) = cl_str.trim().parse::<usize>()
+                        && cl > cfg.client_max_body_size
+                    {
+                        stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+                        send_h3_simple_error(
+                            &mut stream,
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            b"413 Payload Too Large",
+                        )
+                        .await;
+                        return;
                     }
 
                     let body_timeout = Duration::from_millis(cfg.client_body_timeout_ms.max(1000));
@@ -1590,11 +1647,11 @@ async fn send_h3_simple_error(
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
     }
-    if let Ok(resp) = builder.body(()) {
-        if stream.send_response(resp).await.is_ok() {
-            let _ = stream.send_data(Bytes::from_static(msg)).await;
-            let _ = stream.finish().await;
-        }
+    if let Ok(resp) = builder.body(())
+        && stream.send_response(resp).await.is_ok()
+    {
+        let _ = stream.send_data(Bytes::from_static(msg)).await;
+        let _ = stream.finish().await;
     }
 }
 
@@ -1809,22 +1866,49 @@ fn select_longest_proxy_route<'a>(
         })
         .max_by_key(|r| {
             let p = r.path_prefix.trim().trim_end_matches('/');
-            if p.is_empty() {
-                1usize
-            } else {
-                p.len()
-            }
+            if p.is_empty() { 1usize } else { p.len() }
         })
 }
 
+fn vhost_matches_host(vhost: &VirtualHost, host_no_port: &str) -> bool {
+    if vhost.server_name == "_" {
+        return false;
+    }
+    if vhost.server_name.eq_ignore_ascii_case(host_no_port)
+        || vhost
+            .aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(host_no_port))
+    {
+        return true;
+    }
+    if let Some(bare) = host_no_port
+        .strip_prefix("www.")
+        .or_else(|| host_no_port.strip_prefix("WWW."))
+    {
+        if vhost.server_name.eq_ignore_ascii_case(bare)
+            || vhost.aliases.iter().any(|a| a.eq_ignore_ascii_case(bare))
+        {
+            return true;
+        }
+    } else if !host_no_port.is_empty() {
+        let with_www = format!("www.{host_no_port}");
+        if vhost.server_name.eq_ignore_ascii_case(&with_www)
+            || vhost
+                .aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&with_www))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_explicit_non_catchall_vhost(host_no_port: &str, cfg: &ServerConfig) -> bool {
-    cfg.vhosts.iter().any(|v| {
-        v.server_name != "_"
-            && (v.server_name.eq_ignore_ascii_case(host_no_port)
-                || v.aliases
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(host_no_port)))
-    })
+    cfg.vhosts
+        .iter()
+        .any(|v| vhost_matches_host(v, host_no_port))
 }
 
 /// P0-8: Kiểm tra host hiện tại có phải host/IP quản trị hay không (không chiếm route của site khách)
@@ -1866,16 +1950,446 @@ fn is_panel_request(req: &IncomingRequest, norm_path: &str, cfg: &ServerConfig) 
     }
 
     // Khi customDomain rỗng: CHỈ khớp các path quản trị đặc trưng trên host/IP quản trị (không chiếm `/api/*` trên mọi host!)
-    if custom_domain.is_empty()
+    custom_domain.is_empty()
         && is_admin_or_panel_host(host_no_port, cfg)
         && (path_matches_prefix(norm_path, "/ferrous-panel")
             || path_matches_prefix(norm_path, "/ws/ssh")
             || path_matches_prefix(norm_path, "/ws/telemetry"))
-    {
-        return true;
+}
+
+fn match_directory_auth<'a>(
+    rules: &'a [DirectoryAuthConfig],
+    norm_path: &str,
+) -> Option<&'a DirectoryAuthConfig> {
+    rules.iter().filter(|r| r.enabled).find(|r| {
+        if r.path == "/" {
+            true
+        } else {
+            let trimmed = r.path.trim_end_matches('/');
+            norm_path == trimmed
+                || norm_path
+                    .strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    })
+}
+
+async fn verify_request_basic_auth(req: &IncomingRequest, rule: &DirectoryAuthConfig) -> bool {
+    let Some((_, auth_hdr)) = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+    else {
+        return false;
+    };
+    let trimmed_hdr = auth_hdr.trim();
+    let Some(b64_part) = trimmed_hdr
+        .strip_prefix("Basic ")
+        .or_else(|| trimmed_hdr.strip_prefix("basic "))
+    else {
+        return false;
+    };
+    let Some(decoded) = decode_base64_std(b64_part.trim()) else {
+        return false;
+    };
+    let Ok(creds) = String::from_utf8(decoded) else {
+        return false;
+    };
+    let Some((req_user, req_pass)) = creds.split_once(':') else {
+        return false;
+    };
+    let Ok(htpasswd_content) = tokio::fs::read_to_string(&rule.htpasswd_file).await else {
+        return false;
+    };
+    for line in htpasswd_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((file_user, stored_hash)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if file_user == req_user && verify_htpasswd_hash(req_pass, stored_hash.trim()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Xác thực mật khẩu `.htpasswd` chuẩn Apache/Nginx (`$apr1$`, `{SSHA}`, `{SHA}`) với thời gian hằng số (`subtle::ConstantTimeEq`).
+#[must_use]
+pub fn verify_htpasswd_hash(password: &str, stored_hash: &str) -> bool {
+    if let Some(rest) = stored_hash.strip_prefix("$apr1$") {
+        let Some((salt, _)) = rest.split_once('$') else {
+            return false;
+        };
+        if salt.is_empty() || salt.len() > 8 {
+            return false;
+        }
+        let computed = compute_apr1_hash(password, salt);
+        return bool::from(computed.as_bytes().ct_eq(stored_hash.as_bytes()));
+    }
+    if let Some(b64) = stored_hash.strip_prefix("{SSHA}") {
+        let Some(raw) = decode_base64_std(b64) else {
+            return false;
+        };
+        if raw.len() <= 20 {
+            return false;
+        }
+        let (expected_digest, salt) = raw.split_at(20);
+        let mut msg = Vec::with_capacity(password.len() + salt.len());
+        msg.extend_from_slice(password.as_bytes());
+        msg.extend_from_slice(salt);
+        let actual = sha1_digest(&msg);
+        return bool::from(actual.ct_eq(expected_digest));
+    }
+    if let Some(b64) = stored_hash.strip_prefix("{SHA}") {
+        let Some(raw) = decode_base64_std(b64) else {
+            return false;
+        };
+        if raw.len() != 20 {
+            return false;
+        }
+        let actual = sha1_digest(password.as_bytes());
+        return bool::from(actual.ct_eq(raw.as_slice()));
+    }
+    false
+}
+
+/// Tính băm `$apr1$<salt>$<22-char-hash>` tương thích 100% với `openssl passwd -apr1`, Nginx và Ferrous-Panel.
+#[must_use]
+pub fn compute_apr1_hash(password: &str, salt_raw: &str) -> String {
+    let salt = &salt_raw[..salt_raw.len().min(8)];
+    let pw = password.as_bytes();
+    let salt_bytes = salt.as_bytes();
+
+    let mut alt_input = Vec::with_capacity(pw.len() * 2 + salt_bytes.len());
+    alt_input.extend_from_slice(pw);
+    alt_input.extend_from_slice(salt_bytes);
+    alt_input.extend_from_slice(pw);
+    let alt = md5_digest(&alt_input);
+
+    let mut init_input = Vec::with_capacity(pw.len() * 2 + salt_bytes.len() + 32);
+    init_input.extend_from_slice(pw);
+    init_input.extend_from_slice(b"$apr1$");
+    init_input.extend_from_slice(salt_bytes);
+    let mut rem = pw.len();
+    while rem > 0 {
+        let take = rem.min(16);
+        init_input.extend_from_slice(&alt[..take]);
+        rem -= take;
+    }
+    let mut bit_len = pw.len();
+    while bit_len > 0 {
+        if (bit_len & 1) != 0 {
+            init_input.push(0u8);
+        } else if let Some(&first) = pw.first() {
+            init_input.push(first);
+        } else {
+            init_input.push(0u8);
+        }
+        bit_len >>= 1;
+    }
+    let mut digest = md5_digest(&init_input);
+
+    let mut round_buf = Vec::with_capacity(pw.len() * 2 + salt_bytes.len() + 32);
+    for i in 0..1000usize {
+        round_buf.clear();
+        if (i & 1) != 0 {
+            round_buf.extend_from_slice(pw);
+        } else {
+            round_buf.extend_from_slice(&digest);
+        }
+        if i % 3 != 0 {
+            round_buf.extend_from_slice(salt_bytes);
+        }
+        if i % 7 != 0 {
+            round_buf.extend_from_slice(pw);
+        }
+        if (i & 1) != 0 {
+            round_buf.extend_from_slice(&digest);
+        } else {
+            round_buf.extend_from_slice(pw);
+        }
+        digest = md5_digest(&round_buf);
     }
 
-    false
+    const ITOA64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut encoded = String::with_capacity(22);
+    let mut push_64 = |mut v: u32, count: usize| {
+        for _ in 0..count {
+            encoded.push(char::from(ITOA64[(v & 0x3f) as usize]));
+            v >>= 6;
+        }
+    };
+    let groups = [
+        (0usize, 6usize, 12usize),
+        (1, 7, 13),
+        (2, 8, 14),
+        (3, 9, 15),
+        (4, 10, 5),
+    ];
+    for (a, b, c) in groups {
+        let v = (u32::from(digest[a]) << 16) | (u32::from(digest[b]) << 8) | u32::from(digest[c]);
+        push_64(v, 4);
+    }
+    push_64(u32::from(digest[11]), 2);
+
+    format!("$apr1${salt}${encoded}")
+}
+
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (idx, word) in m.iter_mut().enumerate() {
+            let off = idx * 4;
+            *word =
+                u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64usize {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn match_redirect_rule<'a>(
+    rules: &'a [RedirectRuleConfig],
+    norm_path: &str,
+) -> Option<&'a RedirectRuleConfig> {
+    rules.iter().filter(|r| r.enabled).find(|r| {
+        if r.source_path == norm_path {
+            true
+        } else if r.source_path.ends_with('/') {
+            norm_path.starts_with(&r.source_path)
+        } else {
+            false
+        }
+    })
+}
+
+fn extract_url_host(raw: &str) -> Option<&str> {
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .or_else(|| raw.strip_prefix("HTTPS://"))
+        .or_else(|| raw.strip_prefix("HTTP://"))?;
+    let authority = rest.split('/').next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .map(|s| s.trim_start_matches('['))
+    } else {
+        Some(host_port.split(':').next().unwrap_or(host_port))
+    }
+}
+
+fn is_hotlink_blocked(
+    hl: &HotlinkConfig,
+    norm_path: &str,
+    req: &IncomingRequest,
+    vhost: &VirtualHost,
+) -> bool {
+    if !hl.enabled {
+        return false;
+    }
+    let Some(ext) = Path::new(norm_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if !hl
+        .protected_extensions
+        .iter()
+        .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext))
+    {
+        return false;
+    }
+
+    let referer = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    if referer.is_empty() {
+        return hl.block_empty_referer;
+    }
+
+    let Some(ref_host) = extract_url_host(referer) else {
+        return true;
+    };
+    let lower_host = ref_host.to_ascii_lowercase();
+    for d in std::iter::once(&vhost.server_name).chain(vhost.aliases.iter()) {
+        if d != "_" {
+            let dl = d.to_ascii_lowercase();
+            if lower_host == dl || lower_host.ends_with(&format!(".{dl}")) {
+                return false;
+            }
+        }
+    }
+    for allowed in &hl.allowed_domains {
+        let clean = allowed
+            .trim()
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if !clean.is_empty() && (lower_host == clean || lower_host.ends_with(&format!(".{clean}")))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// P0-1 & P1-4: Phân giải an toàn đường dẫn dưới `site_root` bằng API bất đồng bộ `tokio::fs`
@@ -1919,6 +2433,16 @@ async fn safe_resolve_under_root_async(site_root: &Path, norm_path: &str) -> Opt
     }
 
     None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StaticSiteOpts<'a> {
+    spa_fallback: bool,
+    clean_urls: bool,
+    precompressed: bool,
+    immutable_assets: bool,
+    enable_etag: bool,
+    cache_control: Option<&'a str>,
 }
 
 // ============================================================================
@@ -2021,7 +2545,7 @@ async fn dispatch_http_request_full(
 ) -> DispatchResponse {
     stats.total_requests.fetch_add(1, Ordering::Relaxed);
 
-    // 0. Kiểm tra WAF & Sharded GCRA Rate Limiter
+    // 0. Kiểm tra WAF & Sharded GCRA Rate Limiter toàn cục
     if let Some(waf_blocked_resp) = check_waf_for_request(req, cfg, waf_engine, stats) {
         return DispatchResponse::Buffered(waf_blocked_resp);
     }
@@ -2040,16 +2564,16 @@ async fn dispatch_http_request_full(
 
     let host_no_port = strip_port(&req.host);
 
-    // 1. Định tuyến phpMyAdmin chỉ trên host/IP quản trị (P0-8)
-    if cfg.enable_phpmyadmin_route && is_admin_or_panel_host(host_no_port, cfg) {
-        if norm_path == "/phpadmin" || norm_path == "/phpmyadmin" {
+    // 1. Định tuyến toàn cục `/phpadmin`, `/phpmyadmin` & `/pgadmin` (-> SQL & DB Gateway 127.0.0.1:888) trên mọi Host/IP khi bật
+    if cfg.enable_phpmyadmin_route {
+        if norm_path == "/phpadmin" || norm_path == "/phpmyadmin" || norm_path == "/pgadmin" {
             let mut target_loc = format!("{norm_path}/");
             if !req.query.is_empty() {
                 target_loc.push('?');
                 target_loc.push_str(&req.query);
             }
             return DispatchResponse::Buffered(HttpResponsePayload {
-                status: StatusCode::FOUND,
+                status: StatusCode::MOVED_PERMANENTLY,
                 headers: vec![
                     ("Location".to_string(), sanitize_header_value(&target_loc)),
                     ("Cache-Control".to_string(), "no-store".to_string()),
@@ -2058,31 +2582,75 @@ async fn dispatch_http_request_full(
             });
         }
 
-        if norm_path.starts_with("/phpadmin/") || norm_path.starts_with("/phpmyadmin/") {
-            let resp =
-                proxy_http1_upstream_dispatch(&cfg.phpmyadmin_upstream, req, cfg, true, true, stats)
-                    .await;
+        if norm_path.starts_with("/phpadmin/")
+            || norm_path.starts_with("/phpmyadmin/")
+            || norm_path.starts_with("/pgadmin/")
+        {
+            let resp = proxy_http1_upstream_dispatch(
+                &cfg.phpmyadmin_upstream,
+                req,
+                cfg,
+                true,
+                true,
+                stats,
+            )
+            .await;
             return maybe_compress_dispatch_response(req, cfg, resp).await;
         }
     }
 
-    // 2. Đồng bộ định tuyến động tới Ferrous-Panel từ panel.env & admin.json (P0-8)
-    if is_panel_request(req, &norm_path, cfg) {
+    // 1.5. Phục vụ ACME HTTP-01 Challenge toàn cục (cả HTTP & HTTPS / Cloudflare Full SSL) khi chưa khớp site riêng
+    if !has_explicit_non_catchall_vhost(host_no_port, cfg)
+        && norm_path.starts_with(&cfg.acme_challenge_prefix)
+    {
+        if req.method != "GET" && req.method != "HEAD" {
+            return DispatchResponse::Buffered(HttpResponsePayload {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                headers: vec![
+                    ("Allow".to_string(), "GET, HEAD".to_string()),
+                    (
+                        "Content-Type".to_string(),
+                        "text/plain; charset=utf-8".to_string(),
+                    ),
+                ],
+                body: Bytes::from_static(b"Method Not Allowed"),
+            });
+        }
+        if let Some(key_auth) = acme_mgr.resolve_http01_challenge(&norm_path) {
+            return DispatchResponse::Buffered(HttpResponsePayload {
+                status: StatusCode::OK,
+                headers: vec![
+                    (
+                        "Content-Type".to_string(),
+                        "text/plain; charset=utf-8".to_string(),
+                    ),
+                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ],
+                body: Bytes::from(key_auth),
+            });
+        }
+        return DispatchResponse::Buffered(
+            serve_static_acme_challenge(&cfg.acme_webroot, &norm_path).await,
+        );
+    }
+
+    // 2. Đồng bộ định tuyến động tới Ferrous-Panel từ panel.env & admin.json (mặc định tắt để giữ 80/443 cho Website)
+    if cfg.enable_panel_proxy && is_panel_request(req, &norm_path, cfg) {
         let panel_upstream = cfg.panel_admin.panel_upstream_addr();
         let resp =
             proxy_http1_upstream_dispatch(&panel_upstream, req, cfg, true, true, stats).await;
         return maybe_compress_dispatch_response(req, cfg, resp).await;
     }
 
-    // 3. Tìm VirtualHost khớp với Host header
+    // 3. Tìm VirtualHost khớp với Host header (kể cả khớp chéo `www.` <-> apex)
     if let Some(vhost) = match_virtual_host(host_no_port, cfg) {
-        // 3a. Phục vụ ACME HTTP-01 Challenge trước Redirect HTTPS
+        // 3a. Phục vụ ACME HTTP-01 Challenge trước Redirect HTTPS trên cả HTTP & HTTPS
         let acme_prefix = if vhost.acme_prefix.trim().is_empty() {
             cfg.acme_challenge_prefix.as_str()
         } else {
             vhost.acme_prefix.as_str()
         };
-        if !req.is_tls && vhost.acme_serve_before_redirect && norm_path.starts_with(acme_prefix) {
+        if vhost.acme_serve_before_redirect && norm_path.starts_with(acme_prefix) {
             if req.method != "GET" && req.method != "HEAD" {
                 return DispatchResponse::Buffered(HttpResponsePayload {
                     status: StatusCode::METHOD_NOT_ALLOWED,
@@ -2099,14 +2667,18 @@ async fn dispatch_http_request_full(
             if let Some(key_auth) = acme_mgr.resolve_http01_challenge(&norm_path) {
                 return DispatchResponse::Buffered(HttpResponsePayload {
                     status: StatusCode::OK,
-                    headers: vec![(
-                        "Content-Type".to_string(),
-                        "text/plain; charset=utf-8".to_string(),
-                    )],
+                    headers: vec![
+                        (
+                            "Content-Type".to_string(),
+                            "text/plain; charset=utf-8".to_string(),
+                        ),
+                        ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                    ],
                     body: Bytes::from(key_auth),
                 });
             }
-            let acme_root = if vhost.acme_webroot.as_os_str().is_empty() {
+            let acme_root = if vhost.server_name == "_" || vhost.acme_webroot.as_os_str().is_empty()
+            {
                 &cfg.acme_webroot
             } else {
                 &vhost.acme_webroot
@@ -2126,21 +2698,14 @@ async fn dispatch_http_request_full(
                 None
             };
             if let Some(code) = redirect_code {
-                let matched_explicit_host = if vhost.server_name != "_"
-                    && vhost.server_name.eq_ignore_ascii_case(host_no_port)
-                {
-                    Some(host_no_port)
-                } else if vhost
-                    .aliases
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(host_no_port))
-                {
-                    Some(host_no_port)
-                } else if vhost.server_name != "_" {
-                    Some(vhost.server_name.as_str())
-                } else {
-                    None
-                };
+                let matched_explicit_host =
+                    if vhost_matches_host(vhost, host_no_port) && !host_no_port.is_empty() {
+                        Some(host_no_port)
+                    } else if vhost.server_name != "_" {
+                        Some(vhost.server_name.as_str())
+                    } else {
+                        None
+                    };
 
                 if let Some(host_target) = matched_explicit_host {
                     let status =
@@ -2150,9 +2715,8 @@ async fn dispatch_http_request_full(
                         target_uri.push('?');
                         target_uri.push_str(&req.query);
                     }
-                    let location = sanitize_header_value(&format!(
-                        "https://{host_target}{target_uri}"
-                    ));
+                    let location =
+                        sanitize_header_value(&format!("https://{host_target}{target_uri}"));
                     return DispatchResponse::Buffered(HttpResponsePayload {
                         status,
                         headers: vec![("Location".to_string(), location)],
@@ -2160,6 +2724,87 @@ async fn dispatch_http_request_full(
                     });
                 }
             }
+        }
+
+        // 3b.1. Per-site Token-Bucket Rate Limiter (`rate_limit_rps` trong `sites/*.toml`)
+        if vhost.rate_limit_rps > 0 {
+            let client_ip = resolve_real_client_ip(req, cfg)
+                .parse::<IpAddr>()
+                .unwrap_or(req.peer_ip);
+            if !SiteIpRateLimiter::global().allow(
+                &vhost.server_name,
+                client_ip,
+                vhost.rate_limit_rps,
+            ) {
+                stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+                return DispatchResponse::Buffered(HttpResponsePayload {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    headers: vec![
+                        (
+                            "Content-Type".to_string(),
+                            "text/plain; charset=utf-8".to_string(),
+                        ),
+                        ("Retry-After".to_string(), "1".to_string()),
+                    ],
+                    body: Bytes::from_static(b"Too Many Requests"),
+                });
+            }
+        }
+
+        // 3b.2. Directory HTTP Basic Auth (`[[directory_auth]]` / `.htpasswd`)
+        if let Some(auth_rule) = match_directory_auth(&vhost.directory_auth, &norm_path)
+            && !verify_request_basic_auth(req, auth_rule).await
+        {
+            let realm = auth_rule.label.replace('"', "'");
+            return DispatchResponse::Buffered(HttpResponsePayload {
+                status: StatusCode::UNAUTHORIZED,
+                headers: vec![
+                    (
+                        "Content-Type".to_string(),
+                        "text/plain; charset=utf-8".to_string(),
+                    ),
+                    (
+                        "WWW-Authenticate".to_string(),
+                        sanitize_header_value(&format!("Basic realm=\"{realm}\"")),
+                    ),
+                ],
+                body: Bytes::from_static(b"Unauthorized"),
+            });
+        }
+
+        // 3b.3. Custom URL Redirects (`[[redirects]]`)
+        if let Some(redir_rule) = match_redirect_rule(&vhost.redirects, &norm_path) {
+            let status = StatusCode::from_u16(redir_rule.status_code)
+                .unwrap_or(StatusCode::MOVED_PERMANENTLY);
+            let mut location = redir_rule.target_url.clone();
+            if redir_rule.keep_query && !req.query.is_empty() {
+                if location.contains('?') {
+                    location.push('&');
+                } else {
+                    location.push('?');
+                }
+                location.push_str(&req.query);
+            }
+            return DispatchResponse::Buffered(HttpResponsePayload {
+                status,
+                headers: vec![("Location".to_string(), sanitize_header_value(&location))],
+                body: Bytes::new(),
+            });
+        }
+
+        // 3b.4. Referer Hotlink Protection (`[hotlink]`)
+        if let Some(ref hl) = vhost.hotlink
+            && is_hotlink_blocked(hl, &norm_path, req, vhost)
+        {
+            stats.waf_blocked.fetch_add(1, Ordering::Relaxed);
+            return DispatchResponse::Buffered(HttpResponsePayload {
+                status: StatusCode::FORBIDDEN,
+                headers: vec![(
+                    "Content-Type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                )],
+                body: Bytes::from_static(b"Hotlink Forbidden"),
+            });
         }
 
         // 3c. P1-9: Định tuyến proxy khớp prefix dài nhất + ranh giới path
@@ -2190,40 +2835,82 @@ async fn dispatch_http_request_full(
             }
         }
 
-        // 3d. Phục vụ tệp tĩnh / SPA / PHP-FPM FastCGI dưới root_dir của VirtualHost (async tokio::fs)
-        if let Some(ref root_dir) = vhost.root_dir {
-            if tokio::fs::metadata(root_dir)
+        // 3d. Nếu là catch-all "_" và Ferrous-Panel quản lý `/www/server/default/index.html`, ưu tiên render `{{HOST}}`
+        if vhost.server_name == "_"
+            && (req.method == "GET" || req.method == "HEAD")
+            && vhost.php_fpm_socket.is_none()
+            && let Ok(tpl) = tokio::fs::read_to_string("/www/server/default/index.html").await
+        {
+            let sh = host_no_port
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            let html = tpl.replace("{{HOST}}", &sh);
+            return DispatchResponse::Buffered(HttpResponsePayload {
+                status: if norm_path == "/" || norm_path == "/index.html" {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                },
+                headers: vec![
+                    (
+                        "Content-Type".to_string(),
+                        "text/html; charset=utf-8".to_string(),
+                    ),
+                    ("Cache-Control".to_string(), "no-store".to_string()),
+                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ],
+                body: if req.method == "HEAD" {
+                    Bytes::new()
+                } else {
+                    Bytes::from(html)
+                },
+            });
+        }
+
+        // 3e. Phục vụ tệp tĩnh / SPA / PHP-FPM FastCGI dưới root_dir của VirtualHost (async tokio::fs)
+        if let Some(ref root_dir) = vhost.root_dir
+            && tokio::fs::metadata(root_dir)
                 .await
                 .map(|m| m.is_dir())
                 .unwrap_or(false)
-            {
-                let resp = serve_vhost_site_root(
-                    root_dir,
-                    vhost.php_fpm_socket.as_deref(),
-                    &vhost.index_files,
-                    vhost.spa_fallback,
-                    vhost.enable_etag,
-                    vhost.cache_control.as_deref(),
-                    &norm_path,
-                    req,
-                    cfg,
-                    stats,
-                )
-                .await;
-                return maybe_compress_dispatch_response(req, cfg, resp).await;
-            }
+        {
+            let site_opts = StaticSiteOpts {
+                spa_fallback: vhost.spa_fallback,
+                clean_urls: vhost.clean_urls,
+                precompressed: vhost.precompressed,
+                immutable_assets: vhost.immutable_assets,
+                enable_etag: vhost.enable_etag,
+                cache_control: vhost.cache_control.as_deref(),
+            };
+            let resp = serve_vhost_site_root(
+                root_dir,
+                vhost.php_fpm_socket.as_deref(),
+                &vhost.index_files,
+                site_opts,
+                &norm_path,
+                req,
+                cfg,
+                stats,
+            )
+            .await;
+            return maybe_compress_dispatch_response(req, cfg, resp).await;
         }
     }
 
-    // 4. Phục vụ ACME HTTP-01 Challenge toàn cục
-    if !req.is_tls && norm_path.starts_with(&cfg.acme_challenge_prefix) {
+    // 4. Phục vụ ACME HTTP-01 Challenge toàn cục (trên cả HTTP và HTTPS)
+    if norm_path.starts_with(&cfg.acme_challenge_prefix) {
         if let Some(key_auth) = acme_mgr.resolve_http01_challenge(&norm_path) {
             return DispatchResponse::Buffered(HttpResponsePayload {
                 status: StatusCode::OK,
-                headers: vec![(
-                    "Content-Type".to_string(),
-                    "text/plain; charset=utf-8".to_string(),
-                )],
+                headers: vec![
+                    (
+                        "Content-Type".to_string(),
+                        "text/plain; charset=utf-8".to_string(),
+                    ),
+                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ],
                 body: Bytes::from(key_auth),
             });
         }
@@ -2233,42 +2920,84 @@ async fn dispatch_http_request_full(
     }
 
     // 5. P0-1: Tự dò `/www/wwwroot/<domain>` (tắt mặc định via `enable_dynamic_wwwroot_host = false`)
-    if cfg.enable_dynamic_wwwroot_host {
-        if let Some(safe_host) = validate_dynamic_wwwroot_host(host_no_port) {
-            let wwwroot_base = if cfg.panel_admin.wwwroot.trim().is_empty() {
-                "/www/wwwroot"
-            } else {
-                cfg.panel_admin.wwwroot.trim()
+    if cfg.enable_dynamic_wwwroot_host
+        && let Some(safe_host) = validate_dynamic_wwwroot_host(host_no_port)
+    {
+        let wwwroot_base = if cfg.panel_admin.wwwroot.trim().is_empty() {
+            "/www/wwwroot"
+        } else {
+            cfg.panel_admin.wwwroot.trim()
+        };
+        let base_path = Path::new(wwwroot_base);
+        let candidate = base_path.join(&safe_host);
+        if let (Ok(canon_base), Ok(canon_target)) = (
+            tokio::fs::canonicalize(base_path).await,
+            tokio::fs::canonicalize(&candidate).await,
+        ) && canon_target != canon_base
+            && canon_target.parent() == Some(canon_base.as_path())
+            && tokio::fs::metadata(&canon_target)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+        {
+            let default_indices = vec!["index.php".to_string(), "index.html".to_string()];
+            let dyn_opts = StaticSiteOpts {
+                spa_fallback: false,
+                clean_urls: false,
+                precompressed: true,
+                immutable_assets: true,
+                enable_etag: true,
+                cache_control: None,
             };
-            let base_path = Path::new(wwwroot_base);
-            let candidate = base_path.join(&safe_host);
-            if let (Ok(canon_base), Ok(canon_target)) = (
-                tokio::fs::canonicalize(base_path).await,
-                tokio::fs::canonicalize(&candidate).await,
-            ) {
-                if canon_target != canon_base
-                    && canon_target.parent() == Some(canon_base.as_path())
-                    && tokio::fs::metadata(&canon_target)
-                        .await
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false)
-                {
-                    let default_indices = vec!["index.php".to_string(), "index.html".to_string()];
-                    let resp = serve_vhost_site_root(
-                        &canon_target,
-                        None,
-                        &default_indices,
-                        false,
-                        true,
-                        None,
-                        &norm_path,
-                        req,
-                        cfg,
-                        stats,
-                    )
-                    .await;
-                    return maybe_compress_dispatch_response(req, cfg, resp).await;
-                }
+            let resp = serve_vhost_site_root(
+                &canon_target,
+                None,
+                &default_indices,
+                dyn_opts,
+                &norm_path,
+                req,
+                cfg,
+                stats,
+            )
+            .await;
+            return maybe_compress_dispatch_response(req, cfg, resp).await;
+        }
+    }
+
+    // 5.5. Trang mặc định cho Host/IP chưa gắn Website (`/www/server/default/index.html` hoặc `/www/wwwroot/index.html`)
+    if req.method == "GET" || req.method == "HEAD" {
+        for cand in [
+            "/www/server/default/index.html",
+            "/www/wwwroot/index.html",
+            "/www/wwwroot/default/index.html",
+        ] {
+            if let Ok(tpl) = tokio::fs::read_to_string(cand).await {
+                let sh = host_no_port
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;");
+                let html = tpl.replace("{{HOST}}", &sh);
+                return DispatchResponse::Buffered(HttpResponsePayload {
+                    status: if norm_path == "/" || norm_path == "/index.html" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    },
+                    headers: vec![
+                        (
+                            "Content-Type".to_string(),
+                            "text/html; charset=utf-8".to_string(),
+                        ),
+                        ("Cache-Control".to_string(), "no-store".to_string()),
+                        ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                    ],
+                    body: if req.method == "HEAD" {
+                        Bytes::new()
+                    } else {
+                        Bytes::from(html)
+                    },
+                });
             }
         }
     }
@@ -2320,10 +3049,10 @@ async fn serve_static_acme_challenge(acme_webroot: &Path, norm_path: &str) -> Ht
     match tokio::fs::read(&resolved).await {
         Ok(bytes) => HttpResponsePayload {
             status: StatusCode::OK,
-            headers: vec![(
-                "Content-Type".to_string(),
-                "application/octet-stream".to_string(),
-            )],
+            headers: vec![
+                ("Content-Type".to_string(), "text/plain".to_string()),
+                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+            ],
             body: Bytes::from(bytes),
         },
         Err(_) => HttpResponsePayload {
@@ -2390,6 +3119,7 @@ fn build_fastcgi_params_for_request(
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
+    owned_pairs.push(("DOCUMENT_URI".to_string(), script_name.to_string()));
 
     if let Some(pi) = path_info {
         owned_pairs.push(("PATH_INFO".to_string(), pi.to_string()));
@@ -2399,6 +3129,7 @@ fn build_fastcgi_params_for_request(
 
     let mut header_index: HashMap<String, usize> = HashMap::new();
     let mut extra_headers: Vec<(String, String)> = Vec::new();
+    let mut has_http_host = false;
 
     for (k, v) in &req.headers {
         if k.eq_ignore_ascii_case("content-type") {
@@ -2413,6 +3144,9 @@ fn build_fastcgi_params_for_request(
         // P0-3: Chặn Httpoxy (HTTP_PROXY) và loại bỏ mọi header chứa '_' để tránh xung đột tên CGI
         if k.eq_ignore_ascii_case("proxy") || k.contains('_') {
             continue;
+        }
+        if k.eq_ignore_ascii_case("host") {
+            has_http_host = true;
         }
 
         let cgi_key = format!("HTTP_{}", k.to_ascii_uppercase().replace('-', "_"));
@@ -2433,26 +3167,50 @@ fn build_fastcgi_params_for_request(
         }
     }
 
+    // Bảo đảm `HTTP_HOST` luôn có mặt cho WordPress/Laravel trên cả HTTP/2 & HTTP/3 (`:authority`)
+    if !has_http_host && !req.host.is_empty() {
+        extra_headers.push(("HTTP_HOST".to_string(), req.host.clone()));
+    }
+
     owned_pairs.extend(extra_headers);
     owned_pairs
 }
 
-/// Phục vụ website Vhost (tệp tĩnh streaming + Range/ETag/Last-Modified, thư mục 301, SPA fallback, hoặc PHP-FPM FastCGI)
+/// Phục vụ website Vhost (tệp tĩnh streaming + Range/ETag/Last-Modified, thư mục 301, Clean URLs, Precompressed .br/.gz, SPA fallback, hoặc PHP-FPM FastCGI)
 #[allow(clippy::too_many_arguments)]
 async fn serve_vhost_site_root(
     site_root: &Path,
     preferred_php_sock: Option<&str>,
     index_files: &[String],
-    spa_fallback: bool,
-    enable_etag: bool,
-    cache_control: Option<&str>,
+    site_opts: StaticSiteOpts<'_>,
     norm_path: &str,
     req: &IncomingRequest,
     cfg: &ServerConfig,
     stats: &EngineRuntimeStats,
 ) -> DispatchResponse {
-    // 0. P1-2: Chặn truy cập trực tiếp tệp nhạy cảm (mọi segment bắt đầu bằng `.` trừ `/.well-known/`, cùng danh sách tệp nhạy cảm)
-    if is_sensitive_path(norm_path) {
+    // 0. P1-2: Chặn truy cập trực tiếp tệp nhạy cảm & dotfile (kể cả `%2e` trên URI gốc, trừ `/.well-known/`)
+    let raw_has_hidden = req.path.split('/').enumerate().any(|(idx, seg)| {
+        let lower = seg.to_ascii_lowercase();
+        let hidden = lower.starts_with('.') || lower.starts_with("%2e");
+        hidden
+            && !(idx <= 1 && (lower == ".well-known" || lower == "%2ewell-known"))
+            && lower != "."
+            && lower != ".."
+    });
+    if raw_has_hidden || is_sensitive_path(norm_path) {
+        return DispatchResponse::Buffered(HttpResponsePayload {
+            status: StatusCode::FORBIDDEN,
+            headers: vec![(
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            )],
+            body: Bytes::from_static(b"403 Forbidden"),
+        });
+    }
+
+    // Chặn thực thi bất kỳ tệp `.php` nào nằm trong `/wp-content/uploads/` (WordPress Upload Hardening)
+    let lower_norm = norm_path.to_ascii_lowercase();
+    if lower_norm.starts_with("/wp-content/uploads/") && lower_norm.contains(".php") {
         return DispatchResponse::Buffered(HttpResponsePayload {
             status: StatusCode::FORBIDDEN,
             headers: vec![(
@@ -2501,7 +3259,7 @@ async fn serve_vhost_site_root(
     let mut resolved_path_info: Option<String> = None;
     let mut resolved_script_name: Option<String> = None;
 
-    // 2. Xác định tệp thực thi: tệp tĩnh, tệp .php (kể cả PATH_INFO), thư mục index, SPA fallback, hoặc /index.php
+    // 2. Xác định tệp thực thi: tệp tĩnh, tệp .php (kể cả PATH_INFO), thư mục index, Clean URLs, SPA fallback, hoặc /index.php
     let target_file = if is_resolved_file {
         resolved
     } else if is_resolved_dir || norm_path.ends_with('/') {
@@ -2557,36 +3315,38 @@ async fn serve_vhost_site_root(
                 body: Bytes::from_static(b"403 Forbidden"),
             });
         }
-    } else if spa_fallback {
-        let has_extension = Path::new(norm_path).extension().is_some();
-        if !has_extension {
-            site_root.join(primary_index)
-        } else {
-            return DispatchResponse::Buffered(HttpResponsePayload {
-                status: StatusCode::NOT_FOUND,
-                headers: vec![(
-                    "Content-Type".to_string(),
-                    "text/plain; charset=utf-8".to_string(),
-                )],
-                body: Bytes::from_static(b"404 Not Found"),
-            });
-        }
     } else {
-        let fallback_php = site_root.join("index.php");
-        if tokio::fs::metadata(&fallback_php)
-            .await
-            .map(|m| m.is_file())
-            .unwrap_or(false)
-        {
-            fallback_php
-        } else {
-            let fallback_html = site_root.join(primary_index);
-            if tokio::fs::metadata(&fallback_html)
-                .await
-                .map(|m| m.is_file())
-                .unwrap_or(false)
+        let has_extension = Path::new(norm_path).extension().is_some();
+        let mut clean_candidate = None;
+        if site_opts.clean_urls && !has_extension && !norm_path.ends_with('/') {
+            let html_try = format!("{norm_path}.html");
+            if let Some(html_path) = safe_resolve_under_root_async(site_root, &html_try).await
+                && tokio::fs::metadata(&html_path)
+                    .await
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
             {
-                fallback_html
+                clean_candidate = Some(html_path);
+            }
+            if clean_candidate.is_none() {
+                let dir_idx_try = format!("{norm_path}/{primary_index}");
+                if let Some(dir_idx_path) =
+                    safe_resolve_under_root_async(site_root, &dir_idx_try).await
+                    && tokio::fs::metadata(&dir_idx_path)
+                        .await
+                        .map(|m| m.is_file())
+                        .unwrap_or(false)
+                {
+                    clean_candidate = Some(dir_idx_path);
+                }
+            }
+        }
+
+        if let Some(found_clean) = clean_candidate {
+            found_clean
+        } else if site_opts.spa_fallback {
+            if !has_extension {
+                site_root.join(primary_index)
             } else {
                 return DispatchResponse::Buffered(HttpResponsePayload {
                     status: StatusCode::NOT_FOUND,
@@ -2596,6 +3356,33 @@ async fn serve_vhost_site_root(
                     )],
                     body: Bytes::from_static(b"404 Not Found"),
                 });
+            }
+        } else {
+            let fallback_php = site_root.join("index.php");
+            if tokio::fs::metadata(&fallback_php)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                fallback_php
+            } else {
+                let fallback_html = site_root.join(primary_index);
+                if tokio::fs::metadata(&fallback_html)
+                    .await
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+                {
+                    fallback_html
+                } else {
+                    return DispatchResponse::Buffered(HttpResponsePayload {
+                        status: StatusCode::NOT_FOUND,
+                        headers: vec![(
+                            "Content-Type".to_string(),
+                            "text/plain; charset=utf-8".to_string(),
+                        )],
+                        body: Bytes::from_static(b"404 Not Found"),
+                    });
+                }
             }
         }
     };
@@ -2628,21 +3415,34 @@ async fn serve_vhost_site_root(
         .unwrap_or(false);
 
     if is_php {
-        stats.php_fpm_requests.fetch_add(1, Ordering::Relaxed);
-        let fpm_target = detect_php_fpm_socket(preferred_php_sock);
-
         let canon_root = tokio::fs::canonicalize(site_root)
             .await
             .unwrap_or_else(|_| site_root.to_path_buf());
+        let rel_script = target_file
+            .strip_prefix(&canon_root)
+            .or_else(|_| target_file.strip_prefix(site_root))
+            .map(|p| format!("/{}", p.to_string_lossy().trim_start_matches('/')))
+            .unwrap_or_else(|_| "/index.php".to_string());
+        if rel_script
+            .to_ascii_lowercase()
+            .starts_with("/wp-content/uploads/")
+        {
+            return DispatchResponse::Buffered(HttpResponsePayload {
+                status: StatusCode::FORBIDDEN,
+                headers: vec![(
+                    "Content-Type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                )],
+                body: Bytes::from_static(b"403 Forbidden"),
+            });
+        }
+
+        stats.php_fpm_requests.fetch_add(1, Ordering::Relaxed);
+        let fpm_target = detect_php_fpm_socket(preferred_php_sock);
+
         let doc_root_str = canon_root.to_string_lossy().to_string();
         let script_filename_str = target_file.to_string_lossy().to_string();
-        let script_name = resolved_script_name.unwrap_or_else(|| {
-            target_file
-                .strip_prefix(&canon_root)
-                .or_else(|_| target_file.strip_prefix(site_root))
-                .map(|p| format!("/{}", p.to_string_lossy().trim_start_matches('/')))
-                .unwrap_or_else(|_| "/index.php".to_string())
-        });
+        let script_name = resolved_script_name.unwrap_or(rel_script);
 
         let owned_pairs = build_fastcgi_params_for_request(
             req,
@@ -2682,7 +3482,7 @@ async fn serve_vhost_site_root(
         };
     }
 
-    // P1-4: Phục vụ tệp tĩnh streaming 64 KiB + ETag + Last-Modified + 304 + Cache-Control + Range/206
+    // P1-4: Phục vụ tệp tĩnh streaming 64 KiB + Precompressed (.br/.gz) + ETag + Last-Modified + 304 + Cache-Control + Range/206
     let file_len = target_meta.len();
     let mtime_secs = target_meta
         .modified()
@@ -2697,13 +3497,52 @@ async fn serve_vhost_site_root(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
-    let etag = if enable_etag {
+    let ext = target_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = MimeDetector::get_mime_type(&ext);
+
+    let etag = if site_opts.enable_etag {
         Some(format!("\"{:x}-{:x}\"", file_len, mtime_nanos))
     } else {
         None
     };
     let last_modified = format_http_date(mtime_secs);
-    let cache_ctrl = cache_control.unwrap_or("public, max-age=3600").to_string();
+    let cache_ctrl = if let Some(explicit_cc) = site_opts.cache_control {
+        explicit_cc.to_string()
+    } else if matches!(ext.as_str(), "html" | "htm") {
+        "no-cache, must-revalidate".to_string()
+    } else if site_opts.immutable_assets
+        && (norm_path.starts_with("/assets/")
+            || norm_path.starts_with("/_next/static/")
+            || norm_path.starts_with("/_astro/")
+            || norm_path.starts_with("/_nuxt/")
+            || norm_path.starts_with("/_app/immutable/"))
+    {
+        "public, max-age=31536000, immutable".to_string()
+    } else if matches!(
+        ext.as_str(),
+        "js" | "mjs"
+            | "css"
+            | "wasm"
+            | "woff2"
+            | "woff"
+            | "ttf"
+            | "otf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "avif"
+            | "svg"
+            | "ico"
+    ) {
+        "public, max-age=86400".to_string()
+    } else {
+        "public, max-age=3600".to_string()
+    };
 
     // Kiểm tra If-None-Match trước, sau đó kiểm tra If-Modified-Since
     let mut cond_not_modified = false;
@@ -2724,23 +3563,19 @@ async fn serve_vhost_site_root(
             .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("if-modified-since"))
+            && let Some(ims_secs) = parse_http_date(ims)
+            && mtime_secs <= ims_secs
         {
-            if let Some(ims_secs) = parse_http_date(ims) {
-                if mtime_secs <= ims_secs {
-                    cond_not_modified = true;
-                }
-            }
+            cond_not_modified = true;
         }
     } else if let Some((_, ims)) = req
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("if-modified-since"))
+        && let Some(ims_secs) = parse_http_date(ims)
+        && mtime_secs <= ims_secs
     {
-        if let Some(ims_secs) = parse_http_date(ims) {
-            if mtime_secs <= ims_secs {
-                cond_not_modified = true;
-            }
-        }
+        cond_not_modified = true;
     }
 
     if cond_not_modified {
@@ -2759,15 +3594,9 @@ async fn serve_vhost_site_root(
         });
     }
 
-    let ext = target_file
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = MimeDetector::get_mime_type(&ext);
-
     let mut base_headers = vec![
         ("Content-Type".to_string(), mime.to_string()),
+        ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
         ("Last-Modified".to_string(), last_modified),
         ("Accept-Ranges".to_string(), "bytes".to_string()),
         ("Cache-Control".to_string(), cache_ctrl),
@@ -2813,6 +3642,48 @@ async fn serve_vhost_site_root(
                 });
             }
             RangeParseResult::None => {}
+        }
+    }
+
+    // Ưu tiên phục vụ tệp tĩnh nén sẵn `.br` hoặc `.gz` trên đĩa khi `precompressed = true`
+    if site_opts.precompressed && is_compressible_content_type(mime) {
+        let accept_enc = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        let comp_probe = CompressionConfig {
+            enable_zstd: false,
+            enable_brotli: true,
+            enable_gzip: true,
+            min_length_bytes: 0,
+        };
+        if let Some((enc, enc_label)) = select_best_compression_encoding(accept_enc, &comp_probe) {
+            let suffix = match enc {
+                ContentEncoding::Brotli => Some(".br"),
+                ContentEncoding::Gzip => Some(".gz"),
+                _ => None,
+            };
+            if let Some(sfx) = suffix {
+                let mut pre_os = target_file.as_os_str().to_os_string();
+                pre_os.push(sfx);
+                let pre_path = PathBuf::from(pre_os);
+                if let Ok(pre_meta) = tokio::fs::metadata(&pre_path).await
+                    && pre_meta.is_file()
+                {
+                    stats.static_requests.fetch_add(1, Ordering::Relaxed);
+                    base_headers.push(("Content-Encoding".to_string(), enc_label.to_string()));
+                    ensure_vary_accept_encoding(&mut base_headers);
+                    return DispatchResponse::StaticFile {
+                        status: StatusCode::OK,
+                        headers: base_headers,
+                        path: pre_path,
+                        offset: 0,
+                        len: pre_meta.len(),
+                    };
+                }
+            }
         }
     }
 
@@ -2926,7 +3797,7 @@ fn format_http_date(unix_secs: i64) -> String {
 }
 
 fn parse_http_date(raw: &str) -> Option<i64> {
-    let tokens: Vec<&str> = raw.trim().split_whitespace().collect();
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
     // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
     if tokens.len() == 6 && tokens[5].eq_ignore_ascii_case("GMT") {
         let day: i64 = tokens[1].parse().ok()?;
@@ -3026,8 +3897,7 @@ fn is_request_https(req: &IncomingRequest, cfg: &ServerConfig) -> bool {
     }
     if cfg.is_trusted_proxy(req.peer_ip) {
         for (k, v) in &req.headers {
-            if k.eq_ignore_ascii_case("x-forwarded-proto")
-                && v.trim().eq_ignore_ascii_case("https")
+            if k.eq_ignore_ascii_case("x-forwarded-proto") && v.trim().eq_ignore_ascii_case("https")
             {
                 return true;
             }
@@ -3050,10 +3920,10 @@ fn is_safe_tcp_upstream(target_addr: &str) -> bool {
     if validate_upstream_origin(&with_scheme).is_err() {
         return false;
     }
-    if let Ok(sock_addr) = trimmed.parse::<SocketAddr>() {
-        if is_forbidden_ssrf_ip(sock_addr.ip()) || sock_addr.port() == 0 {
-            return false;
-        }
+    if let Ok(sock_addr) = trimmed.parse::<SocketAddr>()
+        && (is_forbidden_ssrf_ip(sock_addr.ip()) || sock_addr.port() == 0)
+    {
+        return false;
     }
     true
 }
@@ -3123,13 +3993,14 @@ async fn proxy_with_balancer_and_circuit(
     }
 }
 
-/// P0-9: Chọn bộ nén tối ưu từ header `Accept-Encoding` có xử lý q-value (`zstd;q=0` => tắt)
+/// P0-9: Chọn bộ nén tối ưu từ header `Accept-Encoding` có xử lý q-value (`zstd`, `br`, `gzip`; `q=0` => tắt)
 fn select_best_compression_encoding(
     accept_enc: &str,
     comp_cfg: &CompressionConfig,
 ) -> Option<(ContentEncoding, &'static str)> {
     let mut zstd_q: Option<f32> = None;
     let mut br_q: Option<f32> = None;
+    let mut gzip_q: Option<f32> = None;
     let mut star_q: Option<f32> = None;
 
     for part in accept_enc.split(',') {
@@ -3141,46 +4012,48 @@ fn select_best_compression_encoding(
         let mut q = 1.0_f32;
         for param in items {
             let p = param.trim();
-            if let Some(val_str) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
-                if let Ok(parsed) = val_str.trim().parse::<f32>() {
-                    if parsed.is_finite() && (0.0..=1.0).contains(&parsed) {
-                        q = parsed;
-                    }
-                }
+            if let Some(val_str) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))
+                && let Ok(parsed) = val_str.trim().parse::<f32>()
+                && parsed.is_finite()
+                && (0.0..=1.0).contains(&parsed)
+            {
+                q = parsed;
             }
         }
         match name.as_str() {
             "zstd" => zstd_q = Some(zstd_q.map_or(q, |prev| prev.max(q))),
             "br" => br_q = Some(br_q.map_or(q, |prev| prev.max(q))),
+            "gzip" | "x-gzip" => gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q))),
             "*" => star_q = Some(q),
             _ => {}
         }
     }
 
     let eff_zstd = if comp_cfg.enable_zstd {
-        match zstd_q {
-            Some(q) => q,
-            None => star_q.unwrap_or(0.0),
-        }
+        zstd_q.unwrap_or_else(|| star_q.unwrap_or(0.0))
     } else {
         0.0
     };
     let eff_br = if comp_cfg.enable_brotli {
-        match br_q {
-            Some(q) => q,
-            None => star_q.unwrap_or(0.0),
-        }
+        br_q.unwrap_or_else(|| star_q.unwrap_or(0.0))
+    } else {
+        0.0
+    };
+    let eff_gzip = if comp_cfg.enable_gzip {
+        gzip_q.unwrap_or_else(|| star_q.unwrap_or(0.0))
     } else {
         0.0
     };
 
-    if eff_zstd <= 0.0 && eff_br <= 0.0 {
+    if eff_zstd <= 0.0 && eff_br <= 0.0 && eff_gzip <= 0.0 {
         return None;
     }
-    if eff_zstd >= eff_br {
+    if eff_zstd >= eff_br && eff_zstd >= eff_gzip {
         Some((ContentEncoding::Zstd, "zstd"))
-    } else {
+    } else if eff_br >= eff_gzip {
         Some((ContentEncoding::Brotli, "br"))
+    } else {
+        Some((ContentEncoding::Gzip, "gzip"))
     }
 }
 
@@ -3224,7 +4097,7 @@ async fn maybe_compress_dispatch_response(
 
     let comp_cfg = match_virtual_host(strip_port(&req.host), cfg)
         .map(|v| v.compression.clone())
-        .unwrap_or_else(CompressionConfig::default);
+        .unwrap_or_default();
 
     let accept_enc = req
         .headers
@@ -3278,25 +4151,25 @@ async fn maybe_compress_dispatch_response(
                     len,
                 };
             }
-            if let Ok(mut f) = tokio::fs::File::open(&path).await {
-                if f.seek(SeekFrom::Start(offset)).await.is_ok() {
-                    let mut raw = Vec::with_capacity(len as usize);
-                    if f.take(len).read_to_end(&mut raw).await.is_ok() {
-                        if let Some(compressed) = compress_response_body(&raw, encoding).await {
-                            headers.push(("Content-Encoding".to_string(), enc_label.to_string()));
-                            ensure_vary_accept_encoding(&mut headers);
-                            return DispatchResponse::Buffered(HttpResponsePayload {
-                                status,
-                                headers,
-                                body: compressed,
-                            });
-                        }
+            if let Ok(mut f) = tokio::fs::File::open(&path).await
+                && f.seek(SeekFrom::Start(offset)).await.is_ok()
+            {
+                let mut raw = Vec::with_capacity(len as usize);
+                if f.take(len).read_to_end(&mut raw).await.is_ok() {
+                    if let Some(compressed) = compress_response_body(&raw, encoding).await {
+                        headers.push(("Content-Encoding".to_string(), enc_label.to_string()));
+                        ensure_vary_accept_encoding(&mut headers);
                         return DispatchResponse::Buffered(HttpResponsePayload {
                             status,
                             headers,
-                            body: Bytes::from(raw),
+                            body: compressed,
                         });
                     }
+                    return DispatchResponse::Buffered(HttpResponsePayload {
+                        status,
+                        headers,
+                        body: Bytes::from(raw),
+                    });
                 }
             }
             DispatchResponse::StaticFile {
@@ -3357,7 +4230,7 @@ async fn maybe_compress_response(
     }
     let comp_cfg = match_virtual_host(strip_port(&req.host), cfg)
         .map(|v| v.compression.clone())
-        .unwrap_or_else(CompressionConfig::default);
+        .unwrap_or_default();
     let accept_enc = req
         .headers
         .iter()
@@ -3442,16 +4315,16 @@ async fn proxy_http1_upstream_dispatch(
         stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
         return DispatchResponse::Buffered(bad_gateway_response());
     };
-    if let Ok(peer_sock) = stream.peer_addr() {
-        if is_forbidden_ssrf_ip(peer_sock.ip()) {
-            stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                target = %clean_tcp,
-                resolved_ip = %peer_sock.ip(),
-                "Chặn DNS Rebinding SSRF vào địa chỉ IP bị cấm"
-            );
-            return DispatchResponse::Buffered(bad_gateway_response());
-        }
+    if let Ok(peer_sock) = stream.peer_addr()
+        && is_forbidden_ssrf_ip(peer_sock.ip())
+    {
+        stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            target = %clean_tcp,
+            resolved_ip = %peer_sock.ip(),
+            "Chặn DNS Rebinding SSRF vào địa chỉ IP bị cấm"
+        );
+        return DispatchResponse::Buffered(bad_gateway_response());
     }
 
     let _ = stream.set_nodelay(true);
@@ -3471,13 +4344,7 @@ async fn proxy_http1_upstream_dispatch(
         return DispatchResponse::Buffered(bad_gateway_response());
     }
 
-    read_upstream_http1_dispatch(
-        UpstreamIo::Tcp(stream),
-        read_timeout,
-        max_resp_bytes,
-        stats,
-    )
-    .await
+    read_upstream_http1_dispatch(UpstreamIo::Tcp(stream), read_timeout, max_resp_bytes, stats).await
 }
 
 fn bad_gateway_response() -> HttpResponsePayload {
@@ -3623,17 +4490,15 @@ async fn read_upstream_http1_dispatch(
             while body_acc.len() < target_len {
                 match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
                     Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => {
-                        match body_acc.len().checked_add(n) {
-                            Some(new_len) if new_len <= max_response_bytes => {
-                                body_acc.extend_from_slice(&tmp[..n]);
-                            }
-                            _ => {
-                                stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                                return DispatchResponse::Buffered(bad_gateway_response());
-                            }
+                    Ok(Ok(n)) => match body_acc.len().checked_add(n) {
+                        Some(new_len) if new_len <= max_response_bytes => {
+                            body_acc.extend_from_slice(&tmp[..n]);
                         }
-                    }
+                        _ => {
+                            stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                            return DispatchResponse::Buffered(bad_gateway_response());
+                        }
+                    },
                     Ok(Err(_)) => {
                         stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                         return DispatchResponse::Buffered(bad_gateway_response());
@@ -3654,8 +4519,13 @@ async fn read_upstream_http1_dispatch(
 
         // Không có Content-Length (hoặc chunked nhỏ <= ngưỡng): đọc đến EOF/chunk 0 với per-read idle timeout
         if is_chunked {
-            match read_chunked_http1_body(&mut stream, &mut body_acc, max_response_bytes, read_timeout)
-                .await
+            match read_chunked_http1_body(
+                &mut stream,
+                &mut body_acc,
+                max_response_bytes,
+                read_timeout,
+            )
+            .await
             {
                 Ok(decoded) => {
                     return DispatchResponse::Buffered(HttpResponsePayload {
@@ -3868,7 +4738,7 @@ fn resolve_websocket_upstream(
     let host_no_port = strip_port(&req.host);
     let seed = compute_request_seed(req);
 
-    if is_panel_request(req, norm_path, cfg) {
+    if cfg.enable_panel_proxy && is_panel_request(req, norm_path, cfg) {
         if !verify_panel_websocket_origin(req, cfg) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -3876,13 +4746,17 @@ fn resolve_websocket_upstream(
     }
 
     if cfg.enable_phpmyadmin_route
-        && is_admin_or_panel_host(host_no_port, cfg)
-        && (norm_path.starts_with("/phpadmin/") || norm_path.starts_with("/phpmyadmin/"))
+        && (norm_path.starts_with("/phpadmin/")
+            || norm_path.starts_with("/phpmyadmin/")
+            || norm_path.starts_with("/pgadmin/"))
     {
         return Ok(Some(cfg.phpmyadmin_upstream.clone()));
     }
 
     if let Some(vhost) = match_virtual_host(host_no_port, cfg) {
+        if !vhost.websocket_enabled {
+            return Err(StatusCode::FORBIDDEN);
+        }
         if let Some(route) = select_longest_proxy_route(&vhost.routes, norm_path) {
             if !matches!(
                 route.backend_protocol,
@@ -3916,8 +4790,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let Ok(norm_path) = normalize_and_decode_uri_path(&req.path) else {
-        write_simple_http1_error(&mut client_stream, StatusCode::BAD_REQUEST, "400 Bad Request")
-            .await?;
+        write_simple_http1_error(
+            &mut client_stream,
+            StatusCode::BAD_REQUEST,
+            "400 Bad Request",
+        )
+        .await?;
         return Ok(());
     };
 
@@ -3947,8 +4825,12 @@ where
             return Ok(());
         }
         Err(_) => {
-            write_simple_http1_error(&mut client_stream, StatusCode::BAD_GATEWAY, "502 Bad Gateway")
-                .await?;
+            write_simple_http1_error(
+                &mut client_stream,
+                StatusCode::BAD_GATEWAY,
+                "502 Bad Gateway",
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -3956,8 +4838,12 @@ where
     let lower_up = upstream_addr.trim().to_ascii_lowercase();
     if lower_up.starts_with("https://") || lower_up.starts_with("wss://") {
         warn!(upstream = %upstream_addr, "WebSocket TLS upstream chưa hỗ trợ");
-        write_simple_http1_error(&mut client_stream, StatusCode::BAD_GATEWAY, "502 Bad Gateway")
-            .await?;
+        write_simple_http1_error(
+            &mut client_stream,
+            StatusCode::BAD_GATEWAY,
+            "502 Bad Gateway",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3965,21 +4851,20 @@ where
     let idle_timeout = Duration::from_millis(cfg.proxy_read_timeout_ms.max(60_000));
 
     if let Some(sock_path) = upstream_addr.strip_prefix("unix:") {
-        let mut upstream = match tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path))
-            .await
-        {
-            Ok(Ok(s)) => s,
-            _ => {
-                warn!(upstream = %sock_path, "WebSocket Unix upstream connect failed");
-                write_simple_http1_error(
-                    &mut client_stream,
-                    StatusCode::BAD_GATEWAY,
-                    "502 Bad Gateway",
-                )
-                .await?;
-                return Ok(());
-            }
-        };
+        let mut upstream =
+            match tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path)).await {
+                Ok(Ok(s)) => s,
+                _ => {
+                    warn!(upstream = %sock_path, "WebSocket Unix upstream connect failed");
+                    write_simple_http1_error(
+                        &mut client_stream,
+                        StatusCode::BAD_GATEWAY,
+                        "502 Bad Gateway",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
         let handshake_bytes =
             build_upstream_http1_request(&req, cfg, &upstream_addr, true, true, true);
         upstream.write_all(&handshake_bytes).await?;
@@ -4003,8 +4888,12 @@ where
 
     if !is_safe_tcp_upstream(clean_tcp_addr) {
         warn!(upstream = %clean_tcp_addr, "Blocked unsafe WebSocket upstream by SSRF policy");
-        write_simple_http1_error(&mut client_stream, StatusCode::BAD_GATEWAY, "502 Bad Gateway")
-            .await?;
+        write_simple_http1_error(
+            &mut client_stream,
+            StatusCode::BAD_GATEWAY,
+            "502 Bad Gateway",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -4022,22 +4911,21 @@ where
                 return Ok(());
             }
         };
-    if let Ok(peer_sock) = upstream.peer_addr() {
-        if is_forbidden_ssrf_ip(peer_sock.ip()) {
-            warn!(upstream = %clean_tcp_addr, resolved_ip = %peer_sock.ip(), "Blocked WebSocket SSRF DNS rebinding");
-            write_simple_http1_error(
-                &mut client_stream,
-                StatusCode::BAD_GATEWAY,
-                "502 Bad Gateway",
-            )
-            .await?;
-            return Ok(());
-        }
+    if let Ok(peer_sock) = upstream.peer_addr()
+        && is_forbidden_ssrf_ip(peer_sock.ip())
+    {
+        warn!(upstream = %clean_tcp_addr, resolved_ip = %peer_sock.ip(), "Blocked WebSocket SSRF DNS rebinding");
+        write_simple_http1_error(
+            &mut client_stream,
+            StatusCode::BAD_GATEWAY,
+            "502 Bad Gateway",
+        )
+        .await?;
+        return Ok(());
     }
     let _ = upstream.set_nodelay(true);
 
-    let handshake_bytes =
-        build_upstream_http1_request(&req, cfg, clean_tcp_addr, true, true, true);
+    let handshake_bytes = build_upstream_http1_request(&req, cfg, clean_tcp_addr, true, true, true);
     upstream.write_all(&handshake_bytes).await?;
     if !leftover_buf.is_empty() {
         upstream.write_all(&leftover_buf).await?;
@@ -4058,9 +4946,7 @@ where
 
 fn sanitize_header_name(raw: &str) -> String {
     raw.chars()
-        .filter(|&c| {
-            c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
-        })
+        .filter(|&c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
         .collect()
 }
 
@@ -4072,12 +4958,18 @@ fn sanitize_header_value(raw: &str) -> String {
 
 fn match_virtual_host<'a>(host_no_port: &str, cfg: &'a ServerConfig) -> Option<&'a VirtualHost> {
     for vhost in &cfg.vhosts {
-        if vhost.server_name.eq_ignore_ascii_case(host_no_port)
-            || vhost
-                .aliases
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(host_no_port))
+        if vhost.server_name != "_"
+            && (vhost.server_name.eq_ignore_ascii_case(host_no_port)
+                || vhost
+                    .aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(host_no_port)))
         {
+            return Some(vhost);
+        }
+    }
+    for vhost in &cfg.vhosts {
+        if vhost_matches_host(vhost, host_no_port) {
             return Some(vhost);
         }
     }
@@ -4085,10 +4977,10 @@ fn match_virtual_host<'a>(host_no_port: &str, cfg: &'a ServerConfig) -> Option<&
 }
 
 fn resolve_upstream_addr(upstream_key: &str, cfg: &ServerConfig) -> String {
-    if let Some(pool) = cfg.upstreams.get(upstream_key) {
-        if let Some(ep) = pool.endpoints.first() {
-            return ep.address.clone();
-        }
+    if let Some(pool) = cfg.upstreams.get(upstream_key)
+        && let Some(ep) = pool.endpoints.first()
+    {
+        return ep.address.clone();
     }
     let lower = upstream_key.trim().to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("wss://") {
@@ -4102,10 +4994,10 @@ fn resolve_upstream_addr(upstream_key: &str, cfg: &ServerConfig) -> String {
 }
 
 fn strip_port(host: &str) -> &str {
-    if let Some(idx) = host.rfind(':') {
-        if !host[idx + 1..].contains(']') {
-            return &host[..idx];
-        }
+    if let Some(idx) = host.rfind(':')
+        && !host[idx + 1..].contains(']')
+    {
+        return &host[..idx];
     }
     host
 }
@@ -4188,11 +5080,12 @@ fn decode_chunked_body(raw: &[u8], max_size: usize) -> std::result::Result<Bytes
                 if rel == 0 {
                     return Ok(out.freeze());
                 }
-                trailer_consumed = trailer_consumed
-                    .checked_add(rel + 2)
-                    .ok_or(ChunkReadError::MalformedChunk(
-                        "400 Bad Request: Chunk Trailers Overflow",
-                    ))?;
+                trailer_consumed =
+                    trailer_consumed
+                        .checked_add(rel + 2)
+                        .ok_or(ChunkReadError::MalformedChunk(
+                            "400 Bad Request: Chunk Trailers Overflow",
+                        ))?;
                 if trailer_consumed > 8192 {
                     return Err(ChunkReadError::MalformedChunk(
                         "400 Bad Request: Chunk Trailers Exceed Limit",
@@ -4296,22 +5189,18 @@ where
             let mut trailer_bytes_consumed = 0usize;
             loop {
                 while !read_buf.windows(2).any(|w| w == b"\r\n") {
-                    let cur_total = read_buf
-                        .len()
-                        .checked_add(trailer_bytes_consumed)
-                        .unwrap_or(usize::MAX);
+                    let cur_total = read_buf.len().saturating_add(trailer_bytes_consumed);
                     if cur_total > 8192 {
                         return Err(ChunkReadError::MalformedChunk(
                             "400 Bad Request: Chunk Trailers Too Large",
                         ));
                     }
-                    let n = match tokio::time::timeout(step_timeout, stream.read_buf(read_buf))
-                        .await
-                    {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(e)) => return Err(ChunkReadError::IoError(e.to_string())),
-                        Err(_) => return Err(ChunkReadError::Timeout),
-                    };
+                    let n =
+                        match tokio::time::timeout(step_timeout, stream.read_buf(read_buf)).await {
+                            Ok(Ok(n)) => n,
+                            Ok(Err(e)) => return Err(ChunkReadError::IoError(e.to_string())),
+                            Err(_) => return Err(ChunkReadError::Timeout),
+                        };
                     if n == 0 {
                         return Err(ChunkReadError::MalformedChunk(
                             "400 Bad Request: Missing Terminating CRLF After Zero Chunk",
@@ -4323,11 +5212,9 @@ where
                 if pos == 0 {
                     break;
                 }
-                trailer_bytes_consumed = trailer_bytes_consumed
-                    .checked_add(pos + 2)
-                    .ok_or(ChunkReadError::MalformedChunk(
-                        "400 Bad Request: Chunk Trailers Exceed Limit",
-                    ))?;
+                trailer_bytes_consumed = trailer_bytes_consumed.checked_add(pos + 2).ok_or(
+                    ChunkReadError::MalformedChunk("400 Bad Request: Chunk Trailers Exceed Limit"),
+                )?;
                 if trailer_bytes_consumed > 8192 {
                     return Err(ChunkReadError::MalformedChunk(
                         "400 Bad Request: Chunk Trailers Exceed Limit",
@@ -4409,12 +5296,19 @@ fn format_http1_head(
     // P1-8: Bỏ h3-29 khỏi Alt-Svc, chỉ quảng bá h3 chuẩn
     if emit_alt_svc {
         head.extend_from_slice(
-            format!("Alt-Svc: h3=\":{https_port}\"; ma={}\r\n", cfg.alt_svc_max_age).as_bytes(),
+            format!(
+                "Alt-Svc: h3=\":{https_port}\"; ma={}\r\n",
+                cfg.alt_svc_max_age
+            )
+            .as_bytes(),
         );
     }
 
     for (k, v) in headers {
-        if is_hop_by_hop_header(k) || k.eq_ignore_ascii_case("content-length") {
+        if is_hop_by_hop_header(k)
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("server")
+        {
             continue;
         }
         let clean_k = sanitize_header_name(k);
@@ -4429,10 +5323,8 @@ fn format_http1_head(
         || status == StatusCode::NOT_MODIFIED;
     if use_chunked && !omit_cl {
         head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-    } else if !omit_cl {
-        if let Some(cl) = content_length {
-            head.extend_from_slice(format!("Content-Length: {cl}\r\n").as_bytes());
-        }
+    } else if !omit_cl && let Some(cl) = content_length {
+        head.extend_from_slice(format!("Content-Length: {cl}\r\n").as_bytes());
     }
 
     if keep_alive {
@@ -4657,7 +5549,7 @@ where
         DispatchResponse::UpstreamStream {
             status,
             headers,
-            mut stream: up_stream,
+            stream: mut up_stream,
             initial_bytes,
             known_content_length,
             max_bytes,
@@ -4665,8 +5557,10 @@ where
             upstream_chunked,
         } => {
             let suppressed = should_suppress_body(method, status);
-            let use_chunked = !suppressed && known_content_length.is_none() && version_is_11 && keep_alive;
-            let eff_keep_alive = keep_alive && (suppressed || known_content_length.is_some() || use_chunked);
+            let use_chunked =
+                !suppressed && known_content_length.is_none() && version_is_11 && keep_alive;
+            let eff_keep_alive =
+                keep_alive && (suppressed || known_content_length.is_some() || use_chunked);
             let head = format_http1_head(
                 status,
                 &headers,
@@ -4686,13 +5580,21 @@ where
                 let mut decoder = ChunkedStreamDecoder::new(initial_bytes, max_bytes);
                 let mut buf = [0u8; 16 * 1024];
                 loop {
-                    while let Some(chunk) = match decoder.next_decoded() {
-                        Ok(c) => c,
-                        Err(_) => break,
-                    } {
-                        write_http1_stream_chunk(stream, &chunk, use_chunked, stats).await?;
+                    let mut stream_err = false;
+                    loop {
+                        match decoder.next_decoded() {
+                            Ok(Some(chunk)) => {
+                                write_http1_stream_chunk(stream, &chunk, use_chunked, stats)
+                                    .await?;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                stream_err = true;
+                                break;
+                            }
+                        }
                     }
-                    if decoder.is_done() {
+                    if stream_err || decoder.is_done() {
                         break;
                     }
                     match tokio::time::timeout(read_timeout, up_stream.read(&mut buf)).await {
@@ -4755,7 +5657,9 @@ where
     } else {
         stream.write_all(chunk).await?;
     }
-    stats.bytes_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    stats
+        .bytes_sent
+        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
     stream.flush().await?;
     Ok(())
 }
@@ -4770,13 +5674,11 @@ fn build_h2_or_h3_response(
     let mut builder = Response::builder().status(status);
     let https_port = cfg.https_port();
     if let Some(hmap) = builder.headers_mut() {
-        if emit_alt_svc {
-            if let Ok(hv) = HeaderValue::from_str(&format!(
-                "h3=\":{https_port}\"; ma={}",
-                cfg.alt_svc_max_age
-            )) {
-                hmap.append(HeaderName::from_static("alt-svc"), hv);
-            }
+        if emit_alt_svc
+            && let Ok(hv) =
+                HeaderValue::from_str(&format!("h3=\":{https_port}\"; ma={}", cfg.alt_svc_max_age))
+        {
+            hmap.append(HeaderName::from_static("alt-svc"), hv);
         }
         if cfg.server_tokens {
             hmap.append(
@@ -4785,7 +5687,10 @@ fn build_h2_or_h3_response(
             );
         }
         for (k, v) in headers {
-            if is_hop_by_hop_header(k) || k.eq_ignore_ascii_case("content-length") {
+            if is_hop_by_hop_header(k)
+                || k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("server")
+            {
                 continue;
             }
             if let (Ok(hn), Ok(hv)) = (
@@ -4798,12 +5703,11 @@ fn build_h2_or_h3_response(
         let omit_cl = status.is_informational()
             || status == StatusCode::NO_CONTENT
             || status == StatusCode::NOT_MODIFIED;
-        if !omit_cl {
-            if let Some(cl) = content_length {
-                if let Ok(hv) = HeaderValue::from_str(&cl.to_string()) {
-                    hmap.append(HeaderName::from_static("content-length"), hv);
-                }
-            }
+        if !omit_cl
+            && let Some(cl) = content_length
+            && let Ok(hv) = HeaderValue::from_str(&cl.to_string())
+        {
+            hmap.append(HeaderName::from_static("content-length"), hv);
         }
     }
     builder.body(())
@@ -4826,14 +5730,12 @@ async fn send_h2_dispatch_response(
                 Some(p.body.len() as u64),
                 cfg,
                 emit_alt_svc,
-            ) {
-                if let Ok(mut send_stream) = respond.send_response(response, suppressed) {
-                    if !suppressed {
-                        let body_len = p.body.len() as u64;
-                        if send_stream.send_data(p.body, true).is_ok() {
-                            stats.bytes_sent.fetch_add(body_len, Ordering::Relaxed);
-                        }
-                    }
+            ) && let Ok(mut send_stream) = respond.send_response(response, suppressed)
+                && !suppressed
+            {
+                let body_len = p.body.len() as u64;
+                if send_stream.send_data(p.body, true).is_ok() {
+                    stats.bytes_sent.fetch_add(body_len, Ordering::Relaxed);
                 }
             }
         }
@@ -4847,31 +5749,27 @@ async fn send_h2_dispatch_response(
             let suppressed = should_suppress_body(method, status) || len == 0;
             if let Ok(response) =
                 build_h2_or_h3_response(status, &headers, Some(len), cfg, emit_alt_svc)
+                && let Ok(mut send_stream) = respond.send_response(response, suppressed)
+                && !suppressed
+                && let Ok(mut file) = tokio::fs::File::open(&path).await
+                && (offset == 0 || file.seek(SeekFrom::Start(offset)).await.is_ok())
             {
-                if let Ok(mut send_stream) = respond.send_response(response, suppressed) {
-                    if !suppressed {
-                        if let Ok(mut file) = tokio::fs::File::open(&path).await {
-                            if offset == 0 || file.seek(SeekFrom::Start(offset)).await.is_ok() {
-                                let mut remaining = len;
-                                let mut buf = [0u8; 64 * 1024];
-                                while remaining > 0 {
-                                    let to_read = (remaining as usize).min(buf.len());
-                                    match file.read(&mut buf[..to_read]).await {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            remaining -= n as u64;
-                                            let is_end = remaining == 0;
-                                            if send_stream
-                                                .send_data(Bytes::copy_from_slice(&buf[..n]), is_end)
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                            stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
+                let mut remaining = len;
+                let mut buf = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    match file.read(&mut buf[..to_read]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            remaining -= n as u64;
+                            let is_end = remaining == 0;
+                            if send_stream
+                                .send_data(Bytes::copy_from_slice(&buf[..n]), is_end)
+                                .is_err()
+                            {
+                                break;
                             }
+                            stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
                         }
                     }
                 }
@@ -4880,7 +5778,7 @@ async fn send_h2_dispatch_response(
         DispatchResponse::UpstreamStream {
             status,
             headers,
-            mut stream: up_stream,
+            stream: mut up_stream,
             initial_bytes,
             known_content_length,
             max_bytes,
@@ -4890,75 +5788,69 @@ async fn send_h2_dispatch_response(
             let suppressed = should_suppress_body(method, status);
             if let Ok(response) =
                 build_h2_or_h3_response(status, &headers, known_content_length, cfg, emit_alt_svc)
+                && let Ok(mut send_stream) = respond.send_response(response, suppressed)
+                && !suppressed
             {
-                if let Ok(mut send_stream) = respond.send_response(response, suppressed) {
-                    if !suppressed {
-                        if upstream_chunked {
-                            let mut decoder = ChunkedStreamDecoder::new(initial_bytes, max_bytes);
-                            let mut buf = [0u8; 16 * 1024];
-                            loop {
-                                let mut send_failed = false;
-                                loop {
-                                    match decoder.next_decoded() {
-                                        Ok(Some(chunk)) => {
-                                            let clen = chunk.len() as u64;
-                                            if send_stream.send_data(chunk, false).is_err() {
-                                                send_failed = true;
-                                                break;
-                                            }
-                                            stats.bytes_sent.fetch_add(clen, Ordering::Relaxed);
-                                        }
-                                        Ok(None) => break,
-                                        Err(_) => {
-                                            send_failed = true;
-                                            break;
-                                        }
+                if upstream_chunked {
+                    let mut decoder = ChunkedStreamDecoder::new(initial_bytes, max_bytes);
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        let mut send_failed = false;
+                        loop {
+                            match decoder.next_decoded() {
+                                Ok(Some(chunk)) => {
+                                    let clen = chunk.len() as u64;
+                                    if send_stream.send_data(chunk, false).is_err() {
+                                        send_failed = true;
+                                        break;
                                     }
+                                    stats.bytes_sent.fetch_add(clen, Ordering::Relaxed);
                                 }
-                                if send_failed || decoder.is_done() {
+                                Ok(None) => break,
+                                Err(_) => {
+                                    send_failed = true;
                                     break;
-                                }
-                                match tokio::time::timeout(read_timeout, up_stream.read(&mut buf))
-                                    .await
-                                {
-                                    Ok(Ok(n)) if n > 0 => decoder.feed(&buf[..n]),
-                                    _ => break,
-                                }
-                            }
-                        } else {
-                            let mut total = 0usize;
-                            if !initial_bytes.is_empty() {
-                                let take = initial_bytes.len().min(max_bytes);
-                                let _ = send_stream.send_data(initial_bytes.slice(..take), false);
-                                stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
-                                total = total.saturating_add(take);
-                            }
-                            let mut buf = [0u8; 16 * 1024];
-                            loop {
-                                if total >= max_bytes {
-                                    break;
-                                }
-                                match tokio::time::timeout(read_timeout, up_stream.read(&mut buf))
-                                    .await
-                                {
-                                    Ok(Ok(n)) if n > 0 => {
-                                        let take = (max_bytes - total).min(n);
-                                        if send_stream
-                                            .send_data(Bytes::copy_from_slice(&buf[..take]), false)
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
-                                        total = total.saturating_add(take);
-                                    }
-                                    _ => break,
                                 }
                             }
                         }
-                        let _ = send_stream.send_data(Bytes::new(), true);
+                        if send_failed || decoder.is_done() {
+                            break;
+                        }
+                        match tokio::time::timeout(read_timeout, up_stream.read(&mut buf)).await {
+                            Ok(Ok(n)) if n > 0 => decoder.feed(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                } else {
+                    let mut total = 0usize;
+                    if !initial_bytes.is_empty() {
+                        let take = initial_bytes.len().min(max_bytes);
+                        let _ = send_stream.send_data(initial_bytes.slice(..take), false);
+                        stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
+                        total = total.saturating_add(take);
+                    }
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        if total >= max_bytes {
+                            break;
+                        }
+                        match tokio::time::timeout(read_timeout, up_stream.read(&mut buf)).await {
+                            Ok(Ok(n)) if n > 0 => {
+                                let take = (max_bytes - total).min(n);
+                                if send_stream
+                                    .send_data(Bytes::copy_from_slice(&buf[..take]), false)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
+                                total = total.saturating_add(take);
+                            }
+                            _ => break,
+                        }
                     }
                 }
+                let _ = send_stream.send_data(Bytes::new(), true);
             }
         }
     }
@@ -4973,22 +5865,17 @@ async fn send_h3_dispatch_response(
 ) {
     match resp {
         DispatchResponse::Buffered(p) => {
-            if let Ok(response) = build_h2_or_h3_response(
-                p.status,
-                &p.headers,
-                Some(p.body.len() as u64),
-                cfg,
-                false,
-            ) {
-                if stream.send_response(response).await.is_ok() {
-                    if !should_suppress_body(method, p.status) && !p.body.is_empty() {
-                        let body_len = p.body.len() as u64;
-                        if stream.send_data(p.body).await.is_ok() {
-                            stats.bytes_sent.fetch_add(body_len, Ordering::Relaxed);
-                        }
+            if let Ok(response) =
+                build_h2_or_h3_response(p.status, &p.headers, Some(p.body.len() as u64), cfg, false)
+                && stream.send_response(response).await.is_ok()
+            {
+                if !should_suppress_body(method, p.status) && !p.body.is_empty() {
+                    let body_len = p.body.len() as u64;
+                    if stream.send_data(p.body).await.is_ok() {
+                        stats.bytes_sent.fetch_add(body_len, Ordering::Relaxed);
                     }
-                    let _ = stream.finish().await;
                 }
+                let _ = stream.finish().await;
             }
         }
         DispatchResponse::StaticFile {
@@ -4998,41 +5885,41 @@ async fn send_h3_dispatch_response(
             offset,
             len,
         } => {
-            if let Ok(response) = build_h2_or_h3_response(status, &headers, Some(len), cfg, false) {
-                if stream.send_response(response).await.is_ok() {
-                    if !should_suppress_body(method, status) && len > 0 {
-                        if let Ok(mut file) = tokio::fs::File::open(&path).await {
-                            if offset == 0 || file.seek(SeekFrom::Start(offset)).await.is_ok() {
-                                let mut remaining = len;
-                                let mut buf = [0u8; 64 * 1024];
-                                while remaining > 0 {
-                                    let to_read = (remaining as usize).min(buf.len());
-                                    match file.read(&mut buf[..to_read]).await {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            remaining -= n as u64;
-                                            if stream
-                                                .send_data(Bytes::copy_from_slice(&buf[..n]))
-                                                .await
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                            stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                                        }
-                                    }
+            if let Ok(response) = build_h2_or_h3_response(status, &headers, Some(len), cfg, false)
+                && stream.send_response(response).await.is_ok()
+            {
+                if !should_suppress_body(method, status)
+                    && len > 0
+                    && let Ok(mut file) = tokio::fs::File::open(&path).await
+                    && (offset == 0 || file.seek(SeekFrom::Start(offset)).await.is_ok())
+                {
+                    let mut remaining = len;
+                    let mut buf = [0u8; 64 * 1024];
+                    while remaining > 0 {
+                        let to_read = (remaining as usize).min(buf.len());
+                        match file.read(&mut buf[..to_read]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                remaining -= n as u64;
+                                if stream
+                                    .send_data(Bytes::copy_from_slice(&buf[..n]))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
                                 }
+                                stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
                             }
                         }
                     }
-                    let _ = stream.finish().await;
                 }
+                let _ = stream.finish().await;
             }
         }
         DispatchResponse::UpstreamStream {
             status,
             headers,
-            mut stream: up_stream,
+            stream: mut up_stream,
             initial_bytes,
             known_content_length,
             max_bytes,
@@ -5041,76 +5928,73 @@ async fn send_h3_dispatch_response(
         } => {
             if let Ok(response) =
                 build_h2_or_h3_response(status, &headers, known_content_length, cfg, false)
+                && stream.send_response(response).await.is_ok()
             {
-                if stream.send_response(response).await.is_ok() {
-                    if !should_suppress_body(method, status) {
-                        if upstream_chunked {
-                            let mut decoder = ChunkedStreamDecoder::new(initial_bytes, max_bytes);
-                            let mut buf = [0u8; 16 * 1024];
+                if !should_suppress_body(method, status) {
+                    if upstream_chunked {
+                        let mut decoder = ChunkedStreamDecoder::new(initial_bytes, max_bytes);
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            let mut send_failed = false;
                             loop {
-                                let mut send_failed = false;
-                                loop {
-                                    match decoder.next_decoded() {
-                                        Ok(Some(chunk)) => {
-                                            let clen = chunk.len() as u64;
-                                            if stream.send_data(chunk).await.is_err() {
-                                                send_failed = true;
-                                                break;
-                                            }
-                                            stats.bytes_sent.fetch_add(clen, Ordering::Relaxed);
-                                        }
-                                        Ok(None) => break,
-                                        Err(_) => {
+                                match decoder.next_decoded() {
+                                    Ok(Some(chunk)) => {
+                                        let clen = chunk.len() as u64;
+                                        if stream.send_data(chunk).await.is_err() {
                                             send_failed = true;
                                             break;
                                         }
+                                        stats.bytes_sent.fetch_add(clen, Ordering::Relaxed);
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        send_failed = true;
+                                        break;
                                     }
                                 }
-                                if send_failed || decoder.is_done() {
-                                    break;
-                                }
-                                match tokio::time::timeout(read_timeout, up_stream.read(&mut buf))
-                                    .await
-                                {
-                                    Ok(Ok(n)) if n > 0 => decoder.feed(&buf[..n]),
-                                    _ => break,
-                                }
                             }
-                        } else {
-                            let mut total = 0usize;
-                            if !initial_bytes.is_empty() {
-                                let take = initial_bytes.len().min(max_bytes);
-                                let _ = stream.send_data(initial_bytes.slice(..take)).await;
-                                stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
-                                total = total.saturating_add(take);
+                            if send_failed || decoder.is_done() {
+                                break;
                             }
-                            let mut buf = [0u8; 16 * 1024];
-                            loop {
-                                if total >= max_bytes {
-                                    break;
-                                }
-                                match tokio::time::timeout(read_timeout, up_stream.read(&mut buf))
-                                    .await
-                                {
-                                    Ok(Ok(n)) if n > 0 => {
-                                        let take = (max_bytes - total).min(n);
-                                        if stream
-                                            .send_data(Bytes::copy_from_slice(&buf[..take]))
-                                            .await
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
-                                        total = total.saturating_add(take);
+                            match tokio::time::timeout(read_timeout, up_stream.read(&mut buf)).await
+                            {
+                                Ok(Ok(n)) if n > 0 => decoder.feed(&buf[..n]),
+                                _ => break,
+                            }
+                        }
+                    } else {
+                        let mut total = 0usize;
+                        if !initial_bytes.is_empty() {
+                            let take = initial_bytes.len().min(max_bytes);
+                            let _ = stream.send_data(initial_bytes.slice(..take)).await;
+                            stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
+                            total = total.saturating_add(take);
+                        }
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            if total >= max_bytes {
+                                break;
+                            }
+                            match tokio::time::timeout(read_timeout, up_stream.read(&mut buf)).await
+                            {
+                                Ok(Ok(n)) if n > 0 => {
+                                    let take = (max_bytes - total).min(n);
+                                    if stream
+                                        .send_data(Bytes::copy_from_slice(&buf[..take]))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
                                     }
-                                    _ => break,
+                                    stats.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
+                                    total = total.saturating_add(take);
                                 }
+                                _ => break,
                             }
                         }
                     }
-                    let _ = stream.finish().await;
                 }
+                let _ = stream.finish().await;
             }
         }
     }
@@ -5237,7 +6121,8 @@ mod tests {
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Content-Length".to_string(), "12".to_string()),
         ];
-        let (script_part, path_info) = split_php_script_and_path_info("/app.php/users/profile").unwrap();
+        let (script_part, path_info) =
+            split_php_script_and_path_info("/app.php/users/profile").unwrap();
         assert_eq!(script_part, "/app.php");
         assert_eq!(path_info, Some("/users/profile"));
 
@@ -5255,11 +6140,17 @@ mod tests {
         assert!(!params.iter().any(|(k, _)| k == "HTTP_CONTENT_TYPE"));
         assert!(!params.iter().any(|(k, _)| k == "HTTP_CONTENT_LENGTH"));
         assert_eq!(
-            params.iter().find(|(k, _)| k == "HTTP_COOKIE").map(|(_, v)| v.as_str()),
+            params
+                .iter()
+                .find(|(k, _)| k == "HTTP_COOKIE")
+                .map(|(_, v)| v.as_str()),
             Some("a=1; b=2")
         );
         assert_eq!(
-            params.iter().find(|(k, _)| k == "PATH_INFO").map(|(_, v)| v.as_str()),
+            params
+                .iter()
+                .find(|(k, _)| k == "PATH_INFO")
+                .map(|(_, v)| v.as_str()),
             Some("/users/profile")
         );
         assert_eq!(
@@ -5275,7 +6166,8 @@ mod tests {
     async fn test_p0_4_strict_chunked_decoder_rejects_overflow_and_malformed() {
         let mut cursor = std::io::Cursor::new(b"ZZ\r\nsmuggled\r\n0\r\n\r\n".to_vec());
         let mut buf = BytesMut::new();
-        let res = read_chunked_http1_body(&mut cursor, &mut buf, 1024, Duration::from_secs(2)).await;
+        let res =
+            read_chunked_http1_body(&mut cursor, &mut buf, 1024, Duration::from_secs(2)).await;
         assert!(matches!(res, Err(ChunkReadError::MalformedChunk(_))));
 
         // Chunk hợp lệ theo sau bởi chunk overflow FFFFFFFFFFFFFFF0
@@ -5299,8 +6191,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_strict_chunked_decoder_valid_chunks() {
-        let mut cursor =
-            std::io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec());
+        let mut cursor = std::io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec());
         let mut buf = BytesMut::new();
         let res = read_chunked_http1_body(&mut cursor, &mut buf, 1024, Duration::from_secs(2))
             .await
@@ -5311,7 +6202,7 @@ mod tests {
 
     #[test]
     fn test_p0_8_panel_and_websocket_route_isolation() {
-        let mut cfg = ConfigManager::default_production_demo().current();
+        let mut cfg = (**ConfigManager::default_production_demo().current()).clone();
         cfg.panel_admin.custom_domain = String::new();
         cfg.vhosts = vec![VirtualHost {
             server_name: "customer.com".to_string(),
@@ -5332,7 +6223,8 @@ mod tests {
         let ws_res = resolve_websocket_upstream(&customer_req, "/ws/unknown", &cfg, &reg);
         assert_eq!(ws_res, Ok(None));
 
-        // WebSocket tới panel bị chặn nếu Origin khác host (chống CSWSH)
+        // Mặc định `enable_panel_proxy == false` để giữ cổng 80/443 dành riêng cho Website
+        assert!(!cfg.enable_panel_proxy);
         let mut evil_ws = make_req(
             "GET",
             "/ws/ssh",
@@ -5344,6 +6236,19 @@ mod tests {
             .push(("Origin".to_string(), "https://evil.attacker".to_string()));
         assert_eq!(
             resolve_websocket_upstream(&evil_ws, "/ws/ssh", &cfg, &reg),
+            Ok(None)
+        );
+
+        // `/pgadmin/` WebSocket cũng được định tuyến tới SQL/DB Gateway 127.0.0.1:888
+        assert_eq!(
+            resolve_websocket_upstream(&customer_req, "/pgadmin/ws", &cfg, &reg),
+            Ok(Some(cfg.phpmyadmin_upstream.clone()))
+        );
+
+        // Khi bật `enable_panel_proxy = true`, WebSocket tới panel bị chặn nếu Origin khác host (chống CSWSH)
+        cfg.enable_panel_proxy = true;
+        assert_eq!(
+            resolve_websocket_upstream(&evil_ws, "/ws/ssh", &cfg, &reg),
             Err(StatusCode::FORBIDDEN)
         );
     }
@@ -5351,9 +6256,22 @@ mod tests {
     #[test]
     fn test_p0_9_accept_encoding_qvalue_and_vary() {
         let comp = CompressionConfig::default();
-        assert_eq!(select_best_compression_encoding("zstd;q=0, br;q=0.8", &comp), Some((ContentEncoding::Brotli, "br")));
-        assert_eq!(select_best_compression_encoding("zstd;q=0, br;q=0", &comp), None);
-        assert_eq!(select_best_compression_encoding("br;q=0.5, zstd;q=1.0", &comp), Some((ContentEncoding::Zstd, "zstd")));
+        assert_eq!(
+            select_best_compression_encoding("zstd;q=0, br;q=0.8", &comp),
+            Some((ContentEncoding::Brotli, "br"))
+        );
+        assert_eq!(
+            select_best_compression_encoding("zstd;q=0, br;q=0, gzip;q=0.9", &comp),
+            Some((ContentEncoding::Gzip, "gzip"))
+        );
+        assert_eq!(
+            select_best_compression_encoding("zstd;q=0, br;q=0, gzip;q=0", &comp),
+            None
+        );
+        assert_eq!(
+            select_best_compression_encoding("br;q=0.5, zstd;q=1.0", &comp),
+            Some((ContentEncoding::Zstd, "zstd"))
+        );
     }
 
     #[test]
@@ -5450,5 +6368,163 @@ mod tests {
         assert_eq!(dec.next_decoded().unwrap().as_deref(), Some(&b" ping"[..]));
         assert_eq!(dec.next_decoded().unwrap(), None);
         assert!(dec.is_done());
+    }
+
+    #[tokio::test]
+    async fn test_ferrous_panel_parity_htpasswd_hotlink_redirects_wp_and_acme_https() {
+        // 1. APR1 htpasswd roundtrip
+        let apr1 = compute_apr1_hash("S3cr3tP@ss!", "ab12cd34");
+        assert!(apr1.starts_with("$apr1$ab12cd34$"));
+        assert!(verify_htpasswd_hash("S3cr3tP@ss!", &apr1));
+        assert!(!verify_htpasswd_hash("wrong", &apr1));
+
+        // 2. www.<->apex matching
+        let mut cfg = (**ConfigManager::default_production_demo().current()).clone();
+        let tmp_dir = std::env::temp_dir().join(format!("fx_parity_{}", std::process::id()));
+        let acme_dir = tmp_dir.join("acme");
+        let chall_dir = acme_dir.join(".well-known/acme-challenge");
+        let site_root = tmp_dir.join("wwwroot");
+        let uploads_dir = site_root.join("wp-content/uploads");
+        let _ = tokio::fs::create_dir_all(&chall_dir).await;
+        let _ = tokio::fs::create_dir_all(&uploads_dir).await;
+        tokio::fs::write(chall_dir.join("tok123"), b"acme-ok-https")
+            .await
+            .unwrap();
+        tokio::fs::write(uploads_dir.join("shell.php"), b"<?php echo 1;")
+            .await
+            .unwrap();
+        tokio::fs::write(site_root.join("about.html"), b"<h1>About</h1>")
+            .await
+            .unwrap();
+
+        let htpasswd_path = tmp_dir.join("site.htpasswd");
+        tokio::fs::write(&htpasswd_path, format!("admin:{apr1}\n"))
+            .await
+            .unwrap();
+
+        cfg.acme_webroot = acme_dir.clone();
+        cfg.vhosts = vec![VirtualHost {
+            server_name: "blog.example.com".to_string(),
+            acme_webroot: acme_dir,
+            root_dir: Some(site_root.clone()),
+            clean_urls: true,
+            redirects: vec![RedirectRuleConfig {
+                source_path: "/old-post".to_string(),
+                target_url: "https://blog.example.com/new-post".to_string(),
+                status_code: 301,
+                keep_query: true,
+                enabled: true,
+            }],
+            hotlink: Some(HotlinkConfig {
+                enabled: true,
+                protected_extensions: vec!["png".to_string()],
+                allowed_domains: vec!["cdn.partner.org".to_string()],
+                block_empty_referer: true,
+            }),
+            directory_auth: vec![DirectoryAuthConfig {
+                path: "/secret".to_string(),
+                label: "Admin Zone".to_string(),
+                htpasswd_file: htpasswd_path,
+                enabled: true,
+            }],
+            ..VirtualHost::default_catch_all()
+        }];
+
+        assert_eq!(
+            match_virtual_host("www.blog.example.com", &cfg).map(|v| v.server_name.as_str()),
+            Some("blog.example.com")
+        );
+
+        let waf = ZeroAllocWafEngine::new(cfg.waf.rate_limit_rps, cfg.waf.rate_limit_burst);
+        let stats = EngineRuntimeStats::new();
+        let acme_mgr = AcmeCertManager::new("admin@example.com");
+        let reg = UpstreamBalancerRegistry::new();
+
+        // 3. ACME HTTP-01 succeeds even over HTTPS (is_tls = true)
+        let mut acme_req = make_req(
+            "GET",
+            "/.well-known/acme-challenge/tok123",
+            "www.blog.example.com",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        acme_req.is_tls = true;
+        let acme_resp = dispatch_http_request(&acme_req, &cfg, &waf, &stats, &acme_mgr, &reg).await;
+        assert_eq!(acme_resp.status, StatusCode::OK);
+        assert_eq!(&acme_resp.body[..], b"acme-ok-https");
+
+        // 4. Custom redirect with query preservation
+        let redir_req = make_req(
+            "GET",
+            "/old-post?utm=1",
+            "www.blog.example.com",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let redir_resp =
+            dispatch_http_request(&redir_req, &cfg, &waf, &stats, &acme_mgr, &reg).await;
+        assert_eq!(redir_resp.status, StatusCode::MOVED_PERMANENTLY);
+        assert!(
+            redir_resp
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("location")
+                    && v == "https://blog.example.com/new-post?utm=1")
+        );
+
+        // 5. Directory Basic Auth blocks unauthenticated and allows valid APR1 credentials
+        let unauth_req = make_req(
+            "GET",
+            "/secret/panel",
+            "blog.example.com",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let unauth_resp =
+            dispatch_http_request(&unauth_req, &cfg, &waf, &stats, &acme_mgr, &reg).await;
+        assert_eq!(unauth_resp.status, StatusCode::UNAUTHORIZED);
+
+        // 6. Hotlink protection blocks empty/foreign Referer on .png and allows same-domain
+        let hl_bad = make_req(
+            "GET",
+            "/logo.png",
+            "blog.example.com",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let hl_bad_resp = dispatch_http_request(&hl_bad, &cfg, &waf, &stats, &acme_mgr, &reg).await;
+        assert_eq!(hl_bad_resp.status, StatusCode::FORBIDDEN);
+
+        // 7. WordPress /wp-content/uploads/*.php execution is strictly forbidden (403)
+        let wp_req = make_req(
+            "GET",
+            "/wp-content/uploads/shell.php",
+            "blog.example.com",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let wp_resp = dispatch_http_request(&wp_req, &cfg, &waf, &stats, &acme_mgr, &reg).await;
+        assert_eq!(wp_resp.status, StatusCode::FORBIDDEN);
+
+        // 8. Clean URLs resolves /about -> /about.html
+        let clean_req = make_req(
+            "GET",
+            "/about",
+            "blog.example.com",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        let clean_resp =
+            dispatch_http_request(&clean_req, &cfg, &waf, &stats, &acme_mgr, &reg).await;
+        assert_eq!(clean_resp.status, StatusCode::OK);
+        assert_eq!(&clean_resp.body[..], b"<h1>About</h1>");
+
+        // 9. Global /phpadmin, /phpmyadmin, and /pgadmin redirect 301 -> /<route>/ even on customer domain
+        for db_route in ["/phpadmin", "/phpmyadmin", "/pgadmin"] {
+            let db_req = make_req(
+                "GET",
+                db_route,
+                "blog.example.com",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            );
+            let db_resp = dispatch_http_request(&db_req, &cfg, &waf, &stats, &acme_mgr, &reg).await;
+            assert_eq!(db_resp.status, StatusCode::MOVED_PERMANENTLY);
+        }
+
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 }

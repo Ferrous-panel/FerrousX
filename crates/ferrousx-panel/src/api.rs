@@ -69,13 +69,13 @@ impl BruteForceGuard {
         let Ok(mut map) = self.failures.lock() else {
             return false;
         };
-        if let Some((count, last_fail)) = map.get(&uid) {
-            if *count >= self.max_attempts {
-                if last_fail.elapsed() < self.lockout_duration {
-                    return true;
-                }
-                map.remove(&uid);
+        if let Some((count, last_fail)) = map.get(&uid)
+            && *count >= self.max_attempts
+        {
+            if last_fail.elapsed() < self.lockout_duration {
+                return true;
             }
+            map.remove(&uid);
         }
         false
     }
@@ -110,11 +110,11 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Đọc hoặc khởi tạo tệp Token quản trị 256-bit CSPRNG từ `/dev/urandom` với quyền `0o600`
 pub fn load_or_init_admin_token(token_path: &Path) -> Result<String> {
     let file_env = ferrousx_config::config::load_default_env_map();
-    if let Some(env_tok) = ferrousx_config::config::resolve_env_var("FERROUSX_ADMIN_TOKEN", &file_env)
+    if let Some(env_tok) =
+        ferrousx_config::config::resolve_env_var("FERROUSX_ADMIN_TOKEN", &file_env)
+        && env_tok.len() >= 32
     {
-        if env_tok.len() >= 32 {
-            return Ok(env_tok);
-        }
+        return Ok(env_tok);
     }
 
     let effective_path =
@@ -127,7 +127,10 @@ pub fn load_or_init_admin_token(token_path: &Path) -> Result<String> {
         let meta = std::fs::symlink_metadata(token_path)
             .with_context(|| format!("Không thể kiểm tra metadata tệp token {:?}", token_path))?;
         if meta.file_type().is_symlink() {
-            anyhow::bail!("Từ chối đọc tệp Admin Token vì là Symlink: {:?}", token_path);
+            anyhow::bail!(
+                "Từ chối đọc tệp Admin Token vì là Symlink: {:?}",
+                token_path
+            );
         }
         // Đảm bảo quyền 0600 trên tệp token
         let _ = std::fs::set_permissions(token_path, std::fs::Permissions::from_mode(0o600));
@@ -174,24 +177,23 @@ pub fn load_or_init_admin_token(token_path: &Path) -> Result<String> {
 /// Đọc trực tiếp Token quản trị hiện hành (hỗ trợ `fx token --rotate` không cần restart daemon)
 pub fn read_current_admin_token(token_path: &Path, fallback: &str) -> String {
     let file_env = ferrousx_config::config::load_default_env_map();
-    if let Some(env_tok) = ferrousx_config::config::resolve_env_var("FERROUSX_ADMIN_TOKEN", &file_env)
+    if let Some(env_tok) =
+        ferrousx_config::config::resolve_env_var("FERROUSX_ADMIN_TOKEN", &file_env)
+        && env_tok.len() >= 32
     {
-        if env_tok.len() >= 32 {
-            return env_tok;
-        }
+        return env_tok;
     }
     let effective_path =
         ferrousx_config::config::resolve_env_var("FERROUSX_ADMIN_TOKEN_FILE", &file_env)
             .map(PathBuf::from)
             .unwrap_or_else(|| token_path.to_path_buf());
-    if let Ok(meta) = std::fs::symlink_metadata(&effective_path) {
-        if !meta.file_type().is_symlink() {
-            if let Ok(content) = std::fs::read_to_string(&effective_path) {
-                let tok = content.trim();
-                if tok.len() >= 32 {
-                    return tok.to_string();
-                }
-            }
+    if let Ok(meta) = std::fs::symlink_metadata(&effective_path)
+        && !meta.file_type().is_symlink()
+        && let Ok(content) = std::fs::read_to_string(&effective_path)
+    {
+        let tok = content.trim();
+        if tok.len() >= 32 {
+            return tok.to_string();
         }
     }
     fallback.to_string()
@@ -201,9 +203,8 @@ pub fn read_current_admin_token(token_path: &Path, fallback: &str) -> String {
 fn prepare_secure_socket_directory(socket_path: &Path) -> Result<()> {
     if let Some(parent) = socket_path.parent() {
         if !parent.exists() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("Không thể tạo thư mục chứa Unix Socket: {:?}", parent)
-            })?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Không thể tạo thư mục chứa Unix Socket: {:?}", parent))?;
         }
         let meta = std::fs::symlink_metadata(parent)
             .with_context(|| format!("Không thể đọc metadata thư mục {:?}", parent))?;
@@ -233,9 +234,12 @@ fn prepare_secure_socket_directory(socket_path: &Path) -> Result<()> {
 /// Bind UnixListener trong thư mục riêng `0o700`, đặt chmod `0o600`/`0o660` rồi `rename` nguyên tử
 /// vào `socket_path` để không tồn tại cửa sổ race quyền truy cập trước khi `accept()`.
 fn bind_unix_listener_with_secure_mode(socket_path: &Path, sock_mode: u32) -> Result<UnixListener> {
-    let parent = socket_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Đường dẫn Unix Socket không có thư mục cha: {:?}", socket_path))?;
+    let parent = socket_path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Đường dẫn Unix Socket không có thư mục cha: {:?}",
+            socket_path
+        )
+    })?;
     let staging_dir = parent.join(format!(".staging-{}", std::process::id()));
     if staging_dir.exists() {
         let _ = std::fs::remove_dir_all(&staging_dir);
@@ -327,6 +331,7 @@ pub async fn start_admin_ipc_server(
 }
 
 /// Xác thực quyền của kết nối Unix Socket dựa trên `SO_PEERCRED` (`uid`/`gid`) và `auth_token`
+#[allow(clippy::too_many_arguments)]
 fn authenticate_ipc_peer(
     peer_uid: u32,
     peer_gid: u32,
@@ -360,10 +365,10 @@ fn authenticate_ipc_peer(
     }
 
     // 3. Nếu thuộc nhóm GID được phép giám sát -> cấp quyền ReadOnly
-    if let Some(allowed_gid) = allow_read_gid {
-        if peer_gid == allowed_gid {
-            return Ok(AdminRole::ReadOnly);
-        }
+    if let Some(allowed_gid) = allow_read_gid
+        && peer_gid == allowed_gid
+    {
+        return Ok(AdminRole::ReadOnly);
     }
 
     Err("Từ chối truy cập IPC: Yêu cầu quyền root/owner hoặc Admin Token hợp lệ")
@@ -435,42 +440,54 @@ fn execute_ipc_command(
     }
 
     match action.as_str() {
-        "reload" | "panel_sync" | "vhost_add" | "vhost_del" => match config_mgr.reload_from_disk() {
-            Ok(new_epoch) => {
-                let updated_cfg = config_mgr.current();
-                on_reload(&updated_cfg);
-                IpcResponse {
-                    success: true,
-                    message: format!(
-                        "Đã đồng bộ '{}' và nạp lại cấu hình + SNI (Zero-Downtime RCU). Epoch: v{new_epoch}",
-                        action
-                    ),
-                    data: Some(serde_json::json!({
-                        "action": action,
-                        "epoch": new_epoch,
-                        "vhosts_count": updated_cfg.vhosts.len(),
-                    })),
-                    latency_us: start_time.elapsed().as_micros() as u64,
+        "reload" | "panel_sync" | "vhost_add" | "vhost_del" => {
+            match config_mgr.reload_from_disk() {
+                Ok(new_epoch) => {
+                    let updated_cfg = config_mgr.current();
+                    on_reload(&updated_cfg);
+                    let site_count = updated_cfg
+                        .vhosts
+                        .iter()
+                        .filter(|v| v.server_name != "_")
+                        .count();
+                    IpcResponse {
+                        success: true,
+                        message: format!(
+                            "Đã đồng bộ '{}' và nạp lại cấu hình + SNI (Zero-Downtime RCU). Epoch: v{new_epoch}",
+                            action
+                        ),
+                        data: Some(serde_json::json!({
+                            "action": action,
+                            "epoch": new_epoch,
+                            "vhosts_count": site_count,
+                        })),
+                        latency_us: start_time.elapsed().as_micros() as u64,
+                    }
                 }
+                Err(err) => IpcResponse {
+                    success: false,
+                    message: format!("Từ chối nạp cấu hình mới (Giữ nguyên cấu hình cũ): {err}"),
+                    data: None,
+                    latency_us: start_time.elapsed().as_micros() as u64,
+                },
             }
-            Err(err) => IpcResponse {
-                success: false,
-                message: format!("Từ chối nạp cấu hình mới (Giữ nguyên cấu hình cũ): {err}"),
-                data: None,
-                latency_us: start_time.elapsed().as_micros() as u64,
-            },
-        },
+        }
 
         "status" => {
             let current_cfg = config_mgr.current();
             let snap = stats.snapshot();
+            let site_count = current_cfg
+                .vhosts
+                .iter()
+                .filter(|v| v.server_name != "_")
+                .count();
             IpcResponse {
                 success: true,
                 message: "Hệ thống FerrousX đang hoạt động ổn định".to_string(),
                 data: Some(serde_json::json!({
                     "epoch": current_cfg.version_epoch,
                     "workers": snap.active_workers,
-                    "vhosts_count": current_cfg.vhosts.len(),
+                    "vhosts_count": site_count,
                     "upstreams_count": current_cfg.upstreams.len(),
                     "quic_enabled": current_cfg.enable_http3_quic,
                     "waf_enabled": current_cfg.waf.enabled,
@@ -664,8 +681,14 @@ mod tests {
 
     #[test]
     fn test_constant_time_eq_security() {
-        assert!(constant_time_eq(b"secret_token_12345", b"secret_token_12345"));
-        assert!(!constant_time_eq(b"secret_token_12345", b"secret_token_12346"));
+        assert!(constant_time_eq(
+            b"secret_token_12345",
+            b"secret_token_12345"
+        ));
+        assert!(!constant_time_eq(
+            b"secret_token_12345",
+            b"secret_token_12346"
+        ));
         assert!(!constant_time_eq(b"short", b"longer_string"));
         assert!(!constant_time_eq(b"", b""));
     }
@@ -689,23 +712,34 @@ mod tests {
 
         // Non-owner with valid token gets FullAdmin
         assert_eq!(
-            authenticate_ipc_peer(1005, 1005, 1000, Some(expected), expected, None, true, &guard),
+            authenticate_ipc_peer(
+                1005,
+                1005,
+                1000,
+                Some(expected),
+                expected,
+                None,
+                true,
+                &guard
+            ),
             Ok(AdminRole::FullAdmin)
         );
 
         // 3 failed attempts trigger brute-force lockout
         for _ in 0..3 {
-            assert!(authenticate_ipc_peer(
-                1009,
-                1009,
-                1000,
-                Some("wrong_token"),
-                expected,
-                None,
-                true,
-                &guard
-            )
-            .is_err());
+            assert!(
+                authenticate_ipc_peer(
+                    1009,
+                    1009,
+                    1000,
+                    Some("wrong_token"),
+                    expected,
+                    None,
+                    true,
+                    &guard
+                )
+                .is_err()
+            );
         }
         assert!(guard.is_locked_out(1009));
     }

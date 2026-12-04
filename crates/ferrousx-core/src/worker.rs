@@ -19,7 +19,7 @@ use ferrousx_config::config::ConfigManager;
 
 use crate::ebpf::EbpfPacketSteerer;
 use crate::metrics::EngineRuntimeStats;
-use crate::numa::{detect_cpu_numa_node, HugePageArenaBuffer};
+use crate::numa::{HugePageArenaBuffer, detect_cpu_numa_node};
 
 /// Ngữ cảnh độc lập của từng Worker (Shared-Nothing Context).
 pub struct WorkerContext {
@@ -75,15 +75,42 @@ impl WorkerContext {
     }
 }
 
-/// Khởi tạo TCP Listener Socket với đầy đủ cờ tối ưu hóa nhân Linux:
-/// SO_REUSEPORT, TCP_NODELAY, TCP_FASTOPEN, TCP_DEFER_ACCEPT và bộ lọc cBPF.
-pub fn bind_reusable_tcp_listener(
-    addr: SocketAddr,
+/// Kiểm tra kernel host có bật hỗ trợ IPv6 hay không (tương thích hoàn toàn với Ferrous-Panel `host_supports_ipv6`).
+#[must_use]
+pub fn host_supports_ipv6() -> bool {
+    match std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6") {
+        Ok(v) => v.trim() != "1",
+        Err(_) => std::path::Path::new("/proc/net/if_inet6").exists(),
+    }
+}
+
+fn bind_socket_with_retry(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
+    let sock_addr: socket2::SockAddr = addr.into();
+    let mut last_err = None;
+    for attempt in 0..12 {
+        match socket.bind(&sock_addr) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse && attempt < 11 => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("socket bind retry exhausted")))
+}
+
+fn build_configured_tcp_socket(
+    bind_addr: SocketAddr,
+    dual_stack_v6: bool,
     num_workers: u32,
     attach_cbpf: bool,
 ) -> io::Result<std::net::TcpListener> {
-    let domain = Domain::for_address(addr);
+    let domain = Domain::for_address(bind_addr);
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if bind_addr.is_ipv6() && dual_stack_v6 {
+        let _ = socket.set_only_v6(false);
+    }
 
     socket.set_reuse_address(true)?;
     socket.set_reuse_port(true)?;
@@ -113,16 +140,40 @@ pub fn bind_reusable_tcp_listener(
         EbpfPacketSteerer::new(num_workers).attach_cpu_locality_cbpf(socket.as_raw_fd())?;
     }
 
-    socket.bind(&addr.into())?;
+    bind_socket_with_retry(&socket, bind_addr)?;
     socket.listen(65535)?; // Backlog cực đại khớp với net.core.somaxconn
 
     Ok(socket.into())
 }
 
-/// Khởi tạo UDP Socket cho HTTP/3 (QUIC) với SO_REUSEPORT + UDP GRO / GSO offload
-pub fn bind_reusable_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    let domain = Domain::for_address(addr);
+/// Khởi tạo TCP Listener Socket với đầy đủ cờ tối ưu hóa nhân Linux:
+/// SO_REUSEPORT, TCP_NODELAY, TCP_FASTOPEN, cBPF và tự động Dual-Stack IPv4+IPv6 (`[::]`) khi bind `0.0.0.0`.
+pub fn bind_reusable_tcp_listener(
+    addr: SocketAddr,
+    num_workers: u32,
+    attach_cbpf: bool,
+) -> io::Result<std::net::TcpListener> {
+    if addr.is_ipv4() && addr.ip().is_unspecified() && host_supports_ipv6() {
+        let v6_dual = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            addr.port(),
+        );
+        if let Ok(listener) = build_configured_tcp_socket(v6_dual, true, num_workers, attach_cbpf) {
+            return Ok(listener);
+        }
+    }
+    build_configured_tcp_socket(addr, false, num_workers, attach_cbpf)
+}
+
+fn build_configured_udp_socket(
+    bind_addr: SocketAddr,
+    dual_stack_v6: bool,
+) -> io::Result<std::net::UdpSocket> {
+    let domain = Domain::for_address(bind_addr);
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if bind_addr.is_ipv6() && dual_stack_v6 {
+        let _ = socket.set_only_v6(false);
+    }
 
     socket.set_reuse_address(true)?;
     socket.set_reuse_port(true)?;
@@ -135,11 +186,23 @@ pub fn bind_reusable_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSoc
     #[cfg(target_os = "linux")]
     configure_udp_gro_gso(socket.as_raw_fd());
 
-    socket.bind(&addr.into())?;
+    bind_socket_with_retry(&socket, bind_addr)?;
     Ok(socket.into())
 }
 
-
+/// Khởi tạo UDP Socket cho HTTP/3 (QUIC) với SO_REUSEPORT + UDP GRO / GSO offload + tự động Dual-Stack IPv6.
+pub fn bind_reusable_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    if addr.is_ipv4() && addr.ip().is_unspecified() && host_supports_ipv6() {
+        let v6_dual = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            addr.port(),
+        );
+        if let Ok(sock) = build_configured_udp_socket(v6_dual, true) {
+            return Ok(sock);
+        }
+    }
+    build_configured_udp_socket(addr, false)
+}
 
 /// Kích hoạt UDP Generic Receive Offload (UDP_GRO) và Generic Segmentation Offload (UDP_SEGMENT)
 #[cfg(target_os = "linux")]
@@ -191,9 +254,8 @@ where
         + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + 'static,
 {
-    let available_cores = core_affinity::get_core_ids().unwrap_or_else(|| {
-        (0..4).map(|id| CoreId { id }).collect()
-    });
+    let available_cores =
+        core_affinity::get_core_ids().unwrap_or_else(|| (0..4).map(|id| CoreId { id }).collect());
 
     let cfg = config_mgr.current();
     let num_workers = if cfg.worker_threads == 0 {
@@ -202,18 +264,24 @@ where
         cfg.worker_threads.min(available_cores.len())
     };
 
-    let http_addr: SocketAddr = cfg
-        .effective_http_addr()
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bind_http_addr không hợp lệ: {e}")))?;
-    let https_addr: SocketAddr = cfg
-        .effective_https_addr()
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bind_https_addr không hợp lệ: {e}")))?;
-    let udp_addr: SocketAddr = cfg
-        .bind_udp_addr
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bind_udp_addr không hợp lệ: {e}")))?;
+    let http_addr: SocketAddr = cfg.effective_http_addr().parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bind_http_addr không hợp lệ: {e}"),
+        )
+    })?;
+    let https_addr: SocketAddr = cfg.effective_https_addr().parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bind_https_addr không hợp lệ: {e}"),
+        )
+    })?;
+    let udp_addr: SocketAddr = cfg.bind_udp_addr.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bind_udp_addr không hợp lệ: {e}"),
+        )
+    })?;
     let enable_quic = cfg.enable_http3_quic;
 
     let worker_entry = Arc::new(worker_entry);
@@ -228,16 +296,10 @@ where
         let entry_clone = Arc::clone(&worker_entry);
 
         // Mỗi Worker tự mở socket riêng trên cùng địa chỉ/cổng nhờ SO_REUSEPORT
-        let http_listener = bind_reusable_tcp_listener(
-            http_addr,
-            num_workers as u32,
-            worker_id == 0,
-        )?;
-        let https_listener = bind_reusable_tcp_listener(
-            https_addr,
-            num_workers as u32,
-            worker_id == 0,
-        )?;
+        let http_listener =
+            bind_reusable_tcp_listener(http_addr, num_workers as u32, worker_id == 0)?;
+        let https_listener =
+            bind_reusable_tcp_listener(https_addr, num_workers as u32, worker_id == 0)?;
         let udp_socket = if enable_quic {
             match bind_reusable_udp_socket(udp_addr) {
                 Ok(sock) => Some(sock),
@@ -256,32 +318,31 @@ where
         };
 
         let thread_name = format!("ferrousx-wkr-{worker_id:02}");
-        let handle = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                if !core_affinity::set_for_current(core_id) {
-                    error!(worker_id, core = core_id.id, "Không thể gắn core_affinity");
-                } else {
-                    info!(
-                        worker_id,
-                        cpu_core = core_id.id,
-                        "Đã ghim cứng Worker vào lõi CPU (Shared-Nothing Architecture)"
-                    );
+        let handle = thread::Builder::new().name(thread_name).spawn(move || {
+            if !core_affinity::set_for_current(core_id) {
+                error!(worker_id, core = core_id.id, "Không thể gắn core_affinity");
+            } else {
+                info!(
+                    worker_id,
+                    cpu_core = core_id.id,
+                    "Đã ghim cứng Worker vào lõi CPU (Shared-Nothing Architecture)"
+                );
+            }
+
+            let ctx = WorkerContext::new(worker_id, core_id, num_workers, cfg_clone, stats_clone);
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Không thể khởi tạo current_thread runtime cho Worker");
+
+            runtime.block_on(async move {
+                if let Err(err) = entry_clone(ctx, http_listener, https_listener, udp_socket).await
+                {
+                    error!(worker_id, error = %err, "Vòng lặp Worker dừng đột ngột");
                 }
-
-                let ctx = WorkerContext::new(worker_id, core_id, num_workers, cfg_clone, stats_clone);
-
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("Không thể khởi tạo current_thread runtime cho Worker");
-
-                runtime.block_on(async move {
-                    if let Err(err) = entry_clone(ctx, http_listener, https_listener, udp_socket).await {
-                        error!(worker_id, error = %err, "Vòng lặp Worker dừng đột ngột");
-                    }
-                });
-            })?;
+            });
+        })?;
 
         handles.push(handle);
     }

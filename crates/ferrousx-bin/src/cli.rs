@@ -14,8 +14,8 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use ferrousx_config::config::{
-    load_default_env_map, resolve_env_var, validate_pem_cert_and_key_files, ConfigManager,
-    SiteConfigToml,
+    ConfigManager, SiteConfigToml, load_default_env_map, resolve_env_var,
+    validate_pem_cert_and_key_files,
 };
 use ferrousx_proxy::fastcgi::detect_php_fpm_socket;
 
@@ -28,7 +28,7 @@ use ferrousx_proxy::fastcgi::detect_php_fpm_socket;
 )]
 pub struct CliArgs {
     /// Đường dẫn tới Unix Domain Socket của FerrousX daemon
-    #[arg(short, long, default_value = "/run/ferrousx/admin.sock")]
+    #[arg(short, long, default_value = "/run/ferrousx/panel-admin.sock")]
     pub socket: PathBuf,
 
     #[command(subcommand)]
@@ -53,11 +53,18 @@ pub enum Commands {
     Workers,
 
     /// Tự động quét và đồng bộ cấu hình từ Ferrous-Panel (panel.env + admin.json + sites/*.toml)
+    #[command(alias = "sync")]
     PanelSync {
         /// Loại panel: 'ferrous', 'cpanel', 'directadmin', 'aapanel', hoặc 'auto'
         #[arg(short, long, default_value = "auto")]
         panel: String,
     },
+
+    /// Thông báo thêm/cập nhật nhanh một VirtualHost qua IPC (`fx vhost-add <DOMAIN>`)
+    VhostAdd { domain: String },
+
+    /// Thông báo xóa nhanh một VirtualHost qua IPC (`fx vhost-del <DOMAIN>`)
+    VhostDel { domain: String },
 
     /// Quản lý Virtual Host (thêm, sửa, xóa, liệt kê)
     Vhost {
@@ -65,10 +72,10 @@ pub enum Commands {
         action: VhostSubcommand,
     },
 
-    /// Xóa bộ nhớ đệm Edge Cache
+    /// Xem thống kê hoặc xóa bộ nhớ đệm Edge Cache
     Cache {
         #[command(subcommand)]
-        action: CacheSubcommand,
+        action: Option<CacheSubcommand>,
     },
 
     /// Kiểm tra tính hợp lệ cú pháp của tệp cấu hình (tương đương nginx -t)
@@ -112,9 +119,7 @@ pub enum VhostSubcommand {
         alt_svc: bool,
     },
     /// Xóa website khỏi bảng định tuyến
-    Del {
-        domain: String,
-    },
+    Del { domain: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -163,24 +168,22 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Info => {
             print_admin_overview(&socket);
         }
-        Commands::Status => {
-            match send_ipc_command(&socket, "status", serde_json::json!({})) {
-                Ok(resp) => {
-                    println!(
-                        "\x1b[1;32m● FerrousX Daemon v{}\x1b[0m — ACTIVE",
-                        env!("CARGO_PKG_VERSION")
-                    );
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                }
-                Err(err) => {
-                    eprintln!(
-                        "\x1b[1;31m● FerrousX Daemon không phản hồi qua socket {:?}: {}\x1b[0m",
-                        socket, err
-                    );
-                    std::process::exit(1);
-                }
+        Commands::Status => match send_ipc_command(&socket, "status", serde_json::json!({})) {
+            Ok(resp) => {
+                println!(
+                    "\x1b[1;32m● FerrousX Daemon v{}\x1b[0m — ACTIVE",
+                    env!("CARGO_PKG_VERSION")
+                );
+                println!("{}", serde_json::to_string_pretty(&resp)?);
             }
-        }
+            Err(err) => {
+                eprintln!(
+                    "\x1b[1;31m● FerrousX Daemon không phản hồi qua socket {:?}: {}\x1b[0m",
+                    socket, err
+                );
+                std::process::exit(1);
+            }
+        },
         Commands::Workers => {
             let resp = send_ipc_command(&socket, "status", serde_json::json!({}))?;
             print_live_telemetry_snapshot(&resp, false);
@@ -201,8 +204,7 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 "\x1b[1;36m[PANEL-SYNC]\x1b[0m Đang đồng bộ cấu hình panel: {}",
                 panel
             );
-            if (panel == "cpanel" || panel == "auto") && Path::new("/etc/apache2/conf.d").exists()
-            {
+            if (panel == "cpanel" || panel == "auto") && Path::new("/etc/apache2/conf.d").exists() {
                 println!("\x1b[1;32m✓\x1b[0m Phát hiện cPanel EasyApache 4.");
             }
             if (panel == "directadmin" || panel == "auto")
@@ -213,7 +215,9 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             if (panel == "ferrous" || panel == "auto")
                 && Path::new("/etc/ferrous-panel/panel.env").exists()
             {
-                println!("\x1b[1;32m✓\x1b[0m Phát hiện Ferrous-Panel v2.5.0 Pure Rust (/etc/ferrous-panel/panel.env + /etc/ferrousx/sites/*.toml).");
+                println!(
+                    "\x1b[1;32m✓\x1b[0m Phát hiện Ferrous-Panel v2.5.0 Pure Rust (/etc/ferrous-panel/panel.env + /etc/ferrousx/sites/*.toml)."
+                );
             }
             if (panel == "ferrous" || panel == "auto")
                 && Path::new("/etc/ferrous-panel/admin.json").exists()
@@ -222,7 +226,11 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     "\x1b[1;32m✓\x1b[0m Phát hiện Ferrous Panel (/etc/ferrous-panel/admin.json)."
                 );
             }
-            match send_ipc_command(&socket, "panel_sync", serde_json::json!({ "panel": panel })) {
+            match send_ipc_command(
+                &socket,
+                "panel_sync",
+                serde_json::json!({ "panel": panel, "source": "ferrousx-ctl" }),
+            ) {
                 Ok(resp) => {
                     println!(
                         "\x1b[1;32m✓\x1b[0m {} ({} µs)",
@@ -231,7 +239,51 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(_) => {
                     let count = send_sighup_to_ferrousx_daemon()?;
-                    println!("\x1b[1;32m✓\x1b[0m Đã gửi SIGHUP đồng bộ tới {count} tiến trình ferrousx-bin");
+                    println!(
+                        "\x1b[1;32m✓\x1b[0m Đã gửi SIGHUP đồng bộ tới {count} tiến trình ferrousx-bin"
+                    );
+                }
+            }
+        }
+        Commands::VhostAdd { domain } => {
+            match send_ipc_command(
+                &socket,
+                "vhost_add",
+                serde_json::json!({ "domain": domain }),
+            ) {
+                Ok(resp) if resp.success => {
+                    println!("\x1b[1;32m✓\x1b[0m {}", resp.message);
+                }
+                Ok(resp) => {
+                    eprintln!("\x1b[1;31m✗\x1b[0m {}", resp.message);
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    let count = send_sighup_to_ferrousx_daemon()?;
+                    println!(
+                        "\x1b[1;32m✓\x1b[0m Đã đồng bộ vhost {domain} qua SIGHUP ({count} tiến trình)"
+                    );
+                }
+            }
+        }
+        Commands::VhostDel { domain } => {
+            match send_ipc_command(
+                &socket,
+                "vhost_del",
+                serde_json::json!({ "domain": domain }),
+            ) {
+                Ok(resp) if resp.success => {
+                    println!("\x1b[1;32m✓\x1b[0m {}", resp.message);
+                }
+                Ok(resp) => {
+                    eprintln!("\x1b[1;31m✗\x1b[0m {}", resp.message);
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    let count = send_sighup_to_ferrousx_daemon()?;
+                    println!(
+                        "\x1b[1;32m✓\x1b[0m Đã đồng bộ xóa vhost {domain} qua SIGHUP ({count} tiến trình)"
+                    );
                 }
             }
         }
@@ -350,7 +402,7 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Cache { action } => {
-            let payload = match action {
+            let payload = match action.unwrap_or(CacheSubcommand::Stats) {
                 CacheSubcommand::PurgeDomain { domain } => {
                     serde_json::json!({ "op": "purge_domain", "domain": domain })
                 }
@@ -363,7 +415,8 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", resp.message);
         }
         Commands::Upgrade { binary } => {
-            let resp = send_ipc_command(&socket, "upgrade", serde_json::json!({ "binary": binary }))?;
+            let resp =
+                send_ipc_command(&socket, "upgrade", serde_json::json!({ "binary": binary }))?;
             println!("{}", resp.message);
         }
     }
@@ -379,25 +432,67 @@ fn resolve_effective_token_file() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/etc/ferrousx/admin.token"))
 }
 
-/// Tự động chọn đường dẫn socket thực tế đang hoạt động (`$FERROUSX_CONTROL_SOCKET`, `/run/ferrousx/admin.sock`, `/run/ferrousx/panel-admin.sock`)
+/// Tự động chọn đường dẫn socket thực tế đang hoạt động (`$FERROUSX_CONTROL_SOCKET`, `$FERROUSX_PANEL_UDS`, `/run/ferrousx/panel-admin.sock`, `/run/ferrousx/admin.sock`)
 fn resolve_effective_socket(preferred: &Path) -> PathBuf {
     let file_env = load_default_env_map();
-    if preferred == Path::new("/run/ferrousx/admin.sock") {
-        if let Some(env_sock) = resolve_env_var("FERROUSX_CONTROL_SOCKET", &file_env) {
-            let env_path = PathBuf::from(env_sock);
-            if env_path.exists() {
-                return env_path;
-            }
+    if (preferred == Path::new("/run/ferrousx/panel-admin.sock")
+        || preferred == Path::new("/run/ferrousx/admin.sock"))
+        && let Some(env_sock) = resolve_env_var("FERROUSX_CONTROL_SOCKET", &file_env)
+            .or_else(|| resolve_env_var("FERROUSX_PANEL_UDS", &file_env))
+    {
+        let env_path = PathBuf::from(env_sock);
+        if env_path.exists() {
+            return env_path;
         }
     }
     if preferred.exists() {
         return preferred.to_path_buf();
     }
-    let alt = Path::new("/run/ferrousx/panel-admin.sock");
-    if alt.exists() {
-        return alt.to_path_buf();
+    let panel_sock = Path::new("/run/ferrousx/panel-admin.sock");
+    if panel_sock.exists() {
+        return panel_sock.to_path_buf();
+    }
+    let legacy_sock = Path::new("/run/ferrousx/admin.sock");
+    if legacy_sock.exists() {
+        return legacy_sock.to_path_buf();
     }
     preferred.to_path_buf()
+}
+
+fn resolve_vps_public_host(file_env: &std::collections::HashMap<String, String>) -> String {
+    if let Some(domain) = resolve_env_var("FERROUS_CUSTOM_DOMAIN", file_env) {
+        let d = domain.trim();
+        if !d.is_empty() && d != "127.0.0.1" && d != "localhost" {
+            return d.to_string();
+        }
+    }
+    if let Ok(panel_env) = std::fs::read_to_string("/etc/ferrous-panel/panel.env") {
+        for line in panel_env.lines() {
+            if let Some(v) = line.trim().strip_prefix("FERROUS_CUSTOM_DOMAIN=") {
+                let d = v.trim().trim_matches(['"', '\'']);
+                if !d.is_empty() && d != "127.0.0.1" && d != "localhost" {
+                    return d.to_string();
+                }
+            }
+        }
+    }
+    if let Some(ip) = resolve_env_var("FERROUSX_SERVER_IP", file_env) {
+        let s = ip.trim();
+        if !s.is_empty() && s != "127.0.0.1" && s != "localhost" {
+            return s.to_string();
+        }
+    }
+    if let Ok(out) = Command::new("hostname").arg("-I").output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for tok in stdout.split_whitespace() {
+            if tok.contains('.') && !tok.starts_with("127.") {
+                return tok.to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
 }
 
 /// Hiển thị bảng tổng quan thông tin quản trị FerrousX trên VPS
@@ -410,20 +505,27 @@ fn print_admin_overview(socket: &Path) {
     let dashboard_addr = resolve_env_var("FERROUSX_DASHBOARD_ADDR", &file_env)
         .unwrap_or_else(|| "127.0.0.1:9090".to_string());
     let token_file = resolve_effective_token_file();
+    let vps_host = resolve_vps_public_host(&file_env);
 
-    println!("\x1b[1;36m======================================================================\x1b[0m");
+    println!(
+        "\x1b[1;36m======================================================================\x1b[0m"
+    );
     println!(
         "\x1b[1;32m   ⚡ FERROUSX VPS ADMIN OVERVIEW — v{} (100% NATIVE RUST)\x1b[0m",
         env!("CARGO_PKG_VERSION")
     );
-    println!("\x1b[1;36m======================================================================\x1b[0m");
+    println!(
+        "\x1b[1;36m======================================================================\x1b[0m"
+    );
     println!(" • Cấu hình chính    : {cfg_path}");
     println!(" • Biến môi trường   : /etc/ferrousx/ferrousx.env");
     println!(" • Thư mục Vhost     : {sites_dir}/*.toml");
     println!(" • Chứng chỉ SSL     : /etc/ferrousx/ssl/fullchain.pem");
     println!(" • Control Socket    : {}", socket.display());
     println!(" • Local WebUI       : http://{dashboard_addr}");
-    println!(" • phpMyAdmin Proxy  : http://<Server-IP>/phpadmin/ (-> 127.0.0.1:888)");
+    println!(
+        " • SQL & DB Gateway  : http://{vps_host}/phpadmin/ | /phpmyadmin/ | /pgadmin/ (backend 127.0.0.1:888)"
+    );
 
     if let Ok(tok) = std::fs::read_to_string(&token_file) {
         let trimmed = tok.trim();
@@ -439,39 +541,79 @@ fn print_admin_overview(socket: &Path) {
     }
 
     if let Ok(resp) = send_ipc_command(socket, "status", serde_json::json!({})) {
-        println!(" • Trạng thái Daemon : \x1b[1;32mONLINE\x1b[0m ({})", resp.message);
+        println!(
+            " • Trạng thái Daemon : \x1b[1;32mONLINE\x1b[0m ({})",
+            resp.message
+        );
         if let Some(data) = resp.data {
             println!(" • Thông số Engine   : {}", data);
         }
     } else {
         println!(" • Trạng thái Daemon : \x1b[1;33mOFFLINE hoặc cần quyền sudo\x1b[0m");
     }
-    println!("\x1b[1;36m======================================================================\x1b[0m");
+    println!(
+        "\x1b[1;36m======================================================================\x1b[0m"
+    );
 }
 
 /// Bảng điều khiển Quản trị Terminal VPS Tương tác (Interactive CLI Menu giống `bt` / `ferrous-panel`)
 fn run_interactive_admin_console(socket: &Path) -> Result<(), Box<dyn std::error::Error>> {
     loop {
-        println!("\n\x1b[1;36m╔════════════════════════════════════════════════════════════════════╗\x1b[0m");
+        let pma_host = resolve_vps_public_host(&load_default_env_map());
+        let pma_label = format!("Khởi động lại SQL/DB Workers ({pma_host}/phpadmin/)");
+        println!(
+            "\n\x1b[1;36m╔════════════════════════════════════════════════════════════════════╗\x1b[0m"
+        );
         println!(
             "\x1b[1;36m║\x1b[0m   \x1b[1;32m⚡ FERROUSX VPS TERMINAL ADMIN CONSOLE (v{})\x1b[0m                 \x1b[1;36m║\x1b[0m",
             env!("CARGO_PKG_VERSION")
         );
-        println!("\x1b[1;36m╠════════════════════════════════════════════════════════════════════╣\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[1]\x1b[0m Xem trạng thái Server, Ports (:80/:443/:888) & RCU Epoch      \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[2]\x1b[0m Kiểm tra cú pháp cấu hình & chứng chỉ SSL (--check-config)    \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[3]\x1b[0m Hot-Reload cấu hình Zero-Downtime (ArcSwap RCU / SIGHUP)      \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[4]\x1b[0m Khởi động lại dịch vụ FerrousX (systemctl restart ferrousx)   \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[5]\x1b[0m Khởi động lại phpMyAdmin nội bộ (127.0.0.1:888)               \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[6]\x1b[0m Liệt kê danh sách Website VirtualHosts đang hoạt động         \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[7]\x1b[0m Thêm nhanh Website VirtualHost mới (Domain + PHP-FPM)         \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[8]\x1b[0m Xóa Website VirtualHost                                       \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[9]\x1b[0m Xem hoặc Xoay vòng (Rotate) khóa bảo mật Admin Token 256-bit  \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[10]\x1b[0m Đồng bộ nóng với Ferrous-Panel (panel.env & sites/*.toml)    \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[11]\x1b[0m Xem nhật ký hệ thống (journalctl -u ferrousx -n 30)          \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[12]\x1b[0m Chạy tự động kiểm tra & sửa chữa dịch vụ (repair.sh)         \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m║\x1b[0m  \x1b[1;33m[0]\x1b[0m Thoát bảng điều khiển (Exit)                                  \x1b[1;36m║\x1b[0m");
-        println!("\x1b[1;36m╚════════════════════════════════════════════════════════════════════╝\x1b[0m");
+        println!(
+            "\x1b[1;36m╠════════════════════════════════════════════════════════════════════╣\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[1]\x1b[0m Xem trạng thái Server, Ports (:80/:443/:888) & RCU Epoch      \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[2]\x1b[0m Kiểm tra cú pháp cấu hình & chứng chỉ SSL (--check-config)    \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[3]\x1b[0m Hot-Reload cấu hình Zero-Downtime (ArcSwap RCU / SIGHUP)      \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[4]\x1b[0m Khởi động lại dịch vụ FerrousX (systemctl restart ferrousx)   \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[5]\x1b[0m {:<61} \x1b[1;36m║\x1b[0m",
+            pma_label
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[6]\x1b[0m Liệt kê danh sách Website VirtualHosts đang hoạt động         \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[7]\x1b[0m Thêm nhanh Website VirtualHost mới (Domain + PHP-FPM)         \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[8]\x1b[0m Xóa Website VirtualHost                                       \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[9]\x1b[0m Xem hoặc Xoay vòng (Rotate) khóa bảo mật Admin Token 256-bit  \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[10]\x1b[0m Đồng bộ nóng với Ferrous-Panel (panel.env & sites/*.toml)    \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[11]\x1b[0m Xem nhật ký hệ thống (journalctl -u ferrousx -n 30)          \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[12]\x1b[0m Chạy tự động kiểm tra & sửa chữa dịch vụ (repair.sh)         \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m║\x1b[0m  \x1b[1;33m[0]\x1b[0m Thoát bảng điều khiển (Exit)                                  \x1b[1;36m║\x1b[0m"
+        );
+        println!(
+            "\x1b[1;36m╚════════════════════════════════════════════════════════════════════╝\x1b[0m"
+        );
         print!("\x1b[1;32mNhập lựa chọn của bạn [0-12]: \x1b[0m");
         io::stdout().flush()?;
 
@@ -513,14 +655,29 @@ fn run_interactive_admin_console(socket: &Path) -> Result<(), Box<dyn std::error
                 }
             }
             "5" => {
-                let status = Command::new("systemctl")
-                    .args(["restart", "ferrous-pma.service"])
-                    .status();
-                match status {
-                    Ok(s) if s.success() => println!(
-                        "\x1b[1;32m✓ Đã khởi động lại ferrous-pma.service (127.0.0.1:888)!\x1b[0m"
-                    ),
-                    _ => eprintln!("\x1b[1;31m✗ Không thể khởi động lại ferrous-pma.service\x1b[0m"),
+                let mut restarted = Vec::new();
+                for unit in [
+                    "ferrous-phpmyadmin.service",
+                    "ferrous-pgadmin.service",
+                    "ferrous-pma.service",
+                ] {
+                    if Path::new(&format!("/etc/systemd/system/{unit}")).exists()
+                        && let Ok(s) = Command::new("systemctl").args(["restart", unit]).status()
+                        && s.success()
+                    {
+                        restarted.push(unit);
+                    }
+                }
+                if !restarted.is_empty() {
+                    println!(
+                        "\x1b[1;32m✓ Đã khởi động lại {:?} -> http://{}/phpadmin/\x1b[0m",
+                        restarted,
+                        resolve_vps_public_host(&load_default_env_map())
+                    );
+                } else {
+                    eprintln!(
+                        "\x1b[1;31m✗ Không tìm thấy hoặc không thể khởi động lại dịch vụ SQL/DB worker\x1b[0m"
+                    );
                 }
             }
             "6" => {
@@ -543,9 +700,8 @@ fn run_interactive_admin_console(socket: &Path) -> Result<(), Box<dyn std::error
                 let domain = prompt_line("Nhập tên miền (ví dụ: example.com): ")?;
                 if !domain.is_empty() {
                     let default_root = format!("/www/wwwroot/{domain}");
-                    let root_str = prompt_line(&format!(
-                        "Nhập thư mục webroot (Enter = {default_root}): "
-                    ))?;
+                    let root_str =
+                        prompt_line(&format!("Nhập thư mục webroot (Enter = {default_root}): "))?;
                     let root_path = if root_str.is_empty() {
                         PathBuf::from(default_root)
                     } else {
@@ -572,7 +728,10 @@ fn run_interactive_admin_console(socket: &Path) -> Result<(), Box<dyn std::error
                         let _ = send_ipc_command(socket, "reload", serde_json::json!({}));
                         println!("\x1b[1;32m✓ Đã xóa {domain} và nạp lại cấu hình!\x1b[0m");
                     } else {
-                        println!("\x1b[1;33mKhông tìm thấy tệp {}\x1b[0m", site_file.display());
+                        println!(
+                            "\x1b[1;33mKhông tìm thấy tệp {}\x1b[0m",
+                            site_file.display()
+                        );
                     }
                 }
             }
@@ -646,14 +805,21 @@ fn print_live_telemetry_snapshot(resp: &IpcResponse, clear_screen: bool) {
         print!("\x1b[2J\x1b[H");
     }
     let d = resp.data.as_ref();
-    let get_u64 = |k: &str| d.and_then(|v| v.get(k)).and_then(|x| x.as_u64()).unwrap_or(0);
+    let get_u64 = |k: &str| {
+        d.and_then(|v| v.get(k))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0)
+    };
     let get_str = |k: &str| {
         d.and_then(|v| v.get(k))
             .and_then(|x| x.as_str())
             .unwrap_or("unknown")
     };
 
-    println!("\x1b[1;36m=== FERROUSX LIVE ENGINE TELEMETRY (v{}) ===\x1b[0m", env!("CARGO_PKG_VERSION"));
+    println!(
+        "\x1b[1;36m=== FERROUSX LIVE ENGINE TELEMETRY (v{}) ===\x1b[0m",
+        env!("CARGO_PKG_VERSION")
+    );
     println!(
         " Epoch: v{} | Uptime: {}s | Active Conns: {} | Total Reqs: {}",
         get_u64("epoch"),
@@ -804,7 +970,18 @@ fn send_ipc_command(
     action: &str,
     payload: serde_json::Value,
 ) -> Result<IpcResponse, Box<dyn std::error::Error>> {
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to connect to symlink IPC socket: {}",
+            socket_path.display()
+        )
+        .into());
+    }
     let mut stream = UnixStream::connect(socket_path)?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let file_env = load_default_env_map();
     let token_file = resolve_effective_token_file();
     let auth_token = resolve_env_var("FERROUSX_ADMIN_TOKEN", &file_env)
@@ -816,8 +993,10 @@ fn send_ipc_command(
         payload,
         auth_token,
     };
-    let json_bytes = serde_json::to_vec(&req)?;
+    let mut json_bytes = serde_json::to_vec(&req)?;
+    json_bytes.push(b'\n');
     stream.write_all(&json_bytes)?;
+    stream.flush()?;
     stream.shutdown(std::net::Shutdown::Write)?;
 
     let mut response_buf = Vec::new();

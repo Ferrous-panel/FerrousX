@@ -11,9 +11,9 @@ NotifyAccess=all
 User=ferrousx
 Group=ferrousx
 
-# Cho phép bind cổng đặc quyền (< 1024: 80, 443), ghim CPU/NUMA và nạp eBPF/XDP
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
+# Cho phép bind cổng đặc quyền (< 1024: 80, 443), đọc chứng chỉ Let's Encrypt (/etc/letsencrypt), ghim CPU/NUMA và nạp eBPF/XDP
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
 
 # Tự động khởi tạo thư mục runtime /run/ferrousx với quyền 0750
 RuntimeDirectory=ferrousx

@@ -20,6 +20,7 @@ ferrousx-config = { path = "../ferrousx-config" }
 ferrousx-proxy = { path = "../ferrousx-proxy" }
 ferrousx-panel = { path = "../ferrousx-panel" }
 tokio.workspace = true
+tokio-rustls.workspace = true
 rustls.workspace = true
 quinn.workspace = true
 rustls-pemfile.workspace = true
@@ -29,6 +30,7 @@ libc.workspace = true
 clap = { version = "4.5.31", features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true

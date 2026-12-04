@@ -2,10 +2,10 @@
 //! Hệ thống Middleware Hook Pipeline (Request Filter -> Header Rewriter ->
 //! Zstd/Brotli Compressor -> P2C Upstream Load Balancer) và hỗ trợ đa giao thức Backend.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use async_compression::tokio::write::{BrotliEncoder, ZstdEncoder};
+use async_compression::tokio::write::{BrotliEncoder, GzipEncoder, ZstdEncoder};
 use bumpalo::Bump;
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -43,6 +43,7 @@ pub enum ContentEncoding {
     Identity,
     Zstd,
     Brotli,
+    Gzip,
 }
 
 /// Trait mở rộng cho các Module / Middleware của FerrousX
@@ -52,7 +53,7 @@ pub trait FerrousMiddleware: Send + Sync {
     fn on_response_headers(&self, status: &mut StatusCode, headers: &mut HeaderMap);
 }
 
-/// 1. Middleware Lọc Bảo Mật & Chống Path Traversal (WAF Filter)
+/// 1\. Middleware Lọc Bảo Mật & Chống Path Traversal (WAF Filter)
 pub struct SecurityFilterMiddleware {
     pub max_uri_len: usize,
 }
@@ -87,7 +88,7 @@ impl FerrousMiddleware for SecurityFilterMiddleware {
     }
 }
 
-/// 2. Middleware Viết Lại Header & Đàm Phán Nén Zstd / Brotli
+/// 2\. Middleware Viết Lại Header & Đàm Phán Nén Zstd / Brotli
 pub struct CompressionAndHeaderMiddleware {
     pub alt_svc_value: HeaderValue,
 }
@@ -98,13 +99,13 @@ impl FerrousMiddleware for CompressionAndHeaderMiddleware {
     }
 
     fn on_request<'a>(&self, ctx: &mut RequestCtx<'a>) -> FilterVerdict {
-        if let Some(accept_enc) = ctx.headers.get(http::header::ACCEPT_ENCODING) {
-            if let Ok(s) = accept_enc.to_str() {
-                if s.contains("zstd") {
-                    ctx.negotiated_encoding = ContentEncoding::Zstd;
-                } else if s.contains("br") {
-                    ctx.negotiated_encoding = ContentEncoding::Brotli;
-                }
+        if let Some(accept_enc) = ctx.headers.get(http::header::ACCEPT_ENCODING)
+            && let Ok(s) = accept_enc.to_str()
+        {
+            if s.contains("zstd") {
+                ctx.negotiated_encoding = ContentEncoding::Zstd;
+            } else if s.contains("br") {
+                ctx.negotiated_encoding = ContentEncoding::Brotli;
             }
         }
         FilterVerdict::Continue
@@ -229,11 +230,11 @@ impl UpstreamBalancer {
         if len == 0 {
             return None;
         }
-        if let Some(candidate) = self.pick_node(seed) {
-            if candidate.healthy.load(Ordering::Relaxed) && candidate.circuit.allow_request(now_ms)
-            {
-                return Some(candidate);
-            }
+        if let Some(candidate) = self.pick_node(seed)
+            && candidate.healthy.load(Ordering::Relaxed)
+            && candidate.circuit.allow_request(now_ms)
+        {
+            return Some(candidate);
         }
         let start = (seed as usize) % len;
         for offset in 0..len {
@@ -288,7 +289,11 @@ impl UpstreamBalancer {
             LoadBalanceAlgorithm::PowerOfTwoChoices => {
                 let idx_a = (seed as usize) % len;
                 let idx_b = ((seed.rotate_right(17) ^ 0x9E3779B97F4A7C15) as usize) % len;
-                let idx_b = if idx_a == idx_b { (idx_a + 1) % len } else { idx_b };
+                let idx_b = if idx_a == idx_b {
+                    (idx_a + 1) % len
+                } else {
+                    idx_b
+                };
 
                 let node_a = &self.nodes[idx_a];
                 let node_b = &self.nodes[idx_b];
@@ -329,8 +334,8 @@ pub fn encode_fastcgi_begin_request(request_id: u16, keep_conn: bool) -> Bytes {
     buf.put_u8(FCGI_BEGIN_REQUEST);
     buf.put_u16(request_id);
     buf.put_u16(8); // contentLength = 8 bytes
-    buf.put_u8(0);  // paddingLength = 0
-    buf.put_u8(0);  // reserved
+    buf.put_u8(0); // paddingLength = 0
+    buf.put_u8(0); // reserved
 
     // 8-byte BeginRequestBody
     buf.put_u16(FCGI_RESPONDER);
@@ -341,10 +346,7 @@ pub fn encode_fastcgi_begin_request(request_id: u16, keep_conn: bool) -> Bytes {
 }
 
 /// Đóng gói bản tin FCGI_PARAMS chia chunk <= 60 KiB để không bao giờ bị cắt `u16` khi params > 65535 bytes
-pub fn encode_fastcgi_params_record(
-    request_id: u16,
-    params: &[(&str, &str)],
-) -> Bytes {
+pub fn encode_fastcgi_params_record(request_id: u16, params: &[(&str, &str)]) -> Bytes {
     const FCGI_VERSION_1: u8 = 1;
     const FCGI_PARAMS: u8 = 4;
 
@@ -390,15 +392,16 @@ pub fn encode_fastcgi_params_record(
     out.freeze()
 }
 
-/// ============================================================================
-/// BỘ PHỤC VỤ ĐA NGÔN NGỮ TƯƠNG THÍCH HOÀN TOÀN NHƯ NGINX
-/// ============================================================================
+// ============================================================================
+// BỘ PHỤC VỤ ĐA NGÔN NGỮ TƯƠNG THÍCH HOÀN TOÀN NHƯ NGINX
+// ============================================================================
 
-/// 1. Bộ Tạo Tham Số CGI Đầy Đủ Tương Thích Nginx fastcgi_params
+/// 1\. Bộ Tạo Tham Số CGI Đầy Đủ Tương Thích Nginx fastcgi_params
 /// Hỗ trợ hoàn hảo: WordPress, Laravel, Symfony, Drupal, Magento, PrestaShop
 pub struct CgiEnvironment;
 
 impl CgiEnvironment {
+    #[allow(clippy::too_many_arguments)]
     pub fn build_standard_params<'a>(
         method: &'a str,
         uri_path: &'a str,
@@ -411,29 +414,53 @@ impl CgiEnvironment {
     ) -> Vec<(&'static str, String)> {
         vec![
             ("GATEWAY_INTERFACE", "CGI/1.1".to_string()),
-            ("SERVER_SOFTWARE", "FerrousX/1.0.0 (Rust Edition 2024)".to_string()),
+            (
+                "SERVER_SOFTWARE",
+                "FerrousX/1.0.0 (Rust Edition 2024)".to_string(),
+            ),
             ("QUERY_STRING", query_string.to_string()),
             ("REQUEST_METHOD", method.to_string()),
             ("CONTENT_TYPE", "".to_string()),
             ("CONTENT_LENGTH", "".to_string()),
             ("SCRIPT_FILENAME", script_filename.to_string()),
             ("SCRIPT_NAME", uri_path.to_string()),
-            ("REQUEST_URI", if query_string.is_empty() { uri_path.to_string() } else { format!("{uri_path}?{query_string}") }),
+            (
+                "REQUEST_URI",
+                if query_string.is_empty() {
+                    uri_path.to_string()
+                } else {
+                    format!("{uri_path}?{query_string}")
+                },
+            ),
             ("DOCUMENT_URI", uri_path.to_string()),
             ("DOCUMENT_ROOT", doc_root.to_string()),
             ("SERVER_PROTOCOL", "HTTP/2.0".to_string()),
             ("REMOTE_ADDR", client_ip.to_string()),
             ("REMOTE_PORT", "443".to_string()),
             ("SERVER_ADDR", "127.0.0.1".to_string()),
-            ("SERVER_PORT", if is_https { "443".to_string() } else { "80".to_string() }),
+            (
+                "SERVER_PORT",
+                if is_https {
+                    "443".to_string()
+                } else {
+                    "80".to_string()
+                },
+            ),
             ("SERVER_NAME", server_name.to_string()),
             ("REDIRECT_STATUS", "200".to_string()),
-            ("HTTPS", if is_https { "on".to_string() } else { "off".to_string() }),
+            (
+                "HTTPS",
+                if is_https {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                },
+            ),
         ]
     }
 }
 
-/// 2. Bộ Phân Giải try_files Chuẩn Nginx (try_files $uri $uri/ /index.php?$args)
+/// 2\. Bộ Phân Giải try_files Chuẩn Nginx (try_files $uri $uri/ /index.php?$args)
 #[derive(Debug, Clone)]
 pub enum TryFilesResult {
     StaticFile(std::path::PathBuf),
@@ -481,7 +508,7 @@ impl TryFilesResolver {
     }
 }
 
-/// 3. Bộ Xác Định MIME Type Chuẩn Nginx (Không phân biệt hoa thường)
+/// 3\. Bộ Xác Định MIME Type Chuẩn Nginx (Không phân biệt hoa thường)
 pub struct MimeDetector;
 
 impl MimeDetector {
@@ -534,7 +561,7 @@ impl MimeDetector {
     }
 }
 
-/// 4. Circuit Breaker Tự Động Cách Ly Backend Lỗi (Độ Ổn Định Enterprise)
+/// 4\. Circuit Breaker Tự Động Cách Ly Backend Lỗi (Độ Ổn Định Enterprise)
 /// Chống sập dây chuyền và chỉ cho phép đúng 1 request thăm dò khi ở trạng thái Half-Open.
 pub struct CircuitBreaker {
     consecutive_failures: AtomicUsize,
@@ -582,12 +609,13 @@ impl CircuitBreaker {
     /// Ghi nhận lỗi 502/503/504 từ Upstream
     pub fn on_failure(&self, now_ms: u64) {
         self.consecutive_failures.fetch_add(1, Ordering::AcqRel);
-        self.last_failure_timestamp_ms.store(now_ms, Ordering::Release);
+        self.last_failure_timestamp_ms
+            .store(now_ms, Ordering::Release);
         self.half_open_probing.store(false, Ordering::Release);
     }
 }
 
-/// 5. Request Coalescing (Singleflight): Hợp Nhất Các Lượt Gọi Trùng Lặp
+/// 5\. Request Coalescing (Singleflight): Hợp Nhất Các Lượt Gọi Trùng Lặp
 /// Ngăn chặn hiện tượng sập Cache Stampede (Dog-piling) khi hàng ngàn kết nối
 /// truy vấn cùng 1 URL backend cùng 1 thời điểm
 pub struct SingleflightGate;
@@ -628,6 +656,17 @@ pub async fn compress_response_body(body: &[u8], encoding: ContentEncoding) -> O
                 None
             }
         }
+        ContentEncoding::Gzip => {
+            let mut encoder = GzipEncoder::new(Vec::with_capacity(body.len() / 2));
+            encoder.write_all(body).await.ok()?;
+            encoder.shutdown().await.ok()?;
+            let compressed = encoder.into_inner();
+            if compressed.len() < body.len() {
+                Some(Bytes::from(compressed))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -652,7 +691,11 @@ mod tests {
     fn test_maglev_and_unhealthy_node_skipping() {
         let balancer = UpstreamBalancer::new(
             LoadBalanceAlgorithm::MaglevConsistentHash,
-            vec!["127.0.0.1:8001".into(), "127.0.0.1:8002".into(), "127.0.0.1:8003".into()],
+            vec![
+                "127.0.0.1:8001".into(),
+                "127.0.0.1:8002".into(),
+                "127.0.0.1:8003".into(),
+            ],
         );
         let first = balancer.pick_healthy_node(42, 1000).unwrap();
         let second = balancer.pick_healthy_node(42, 1000).unwrap();
@@ -665,10 +708,22 @@ mod tests {
 
     #[test]
     fn test_mime_detector_case_insensitive_and_extended() {
-        assert_eq!(MimeDetector::get_mime_type("HTML"), "text/html; charset=utf-8");
-        assert_eq!(MimeDetector::get_mime_type("webmanifest"), "application/manifest+json");
-        assert_eq!(MimeDetector::get_mime_type("csv"), "text/csv; charset=utf-8");
-        assert_eq!(MimeDetector::get_mime_type("map"), "application/json; charset=utf-8");
+        assert_eq!(
+            MimeDetector::get_mime_type("HTML"),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            MimeDetector::get_mime_type("webmanifest"),
+            "application/manifest+json"
+        );
+        assert_eq!(
+            MimeDetector::get_mime_type("csv"),
+            "text/csv; charset=utf-8"
+        );
+        assert_eq!(
+            MimeDetector::get_mime_type("map"),
+            "application/json; charset=utf-8"
+        );
     }
 
     #[test]
@@ -681,5 +736,3 @@ mod tests {
         assert_eq!(first_len, 60_000);
     }
 }
-
-
